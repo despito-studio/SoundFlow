@@ -233,6 +233,27 @@ pub unsafe extern "C" fn sf_command(bytes: *const u8, length: usize) -> *mut c_c
                 message["method"].as_str().unwrap_or(""),
                 message["args"].as_array().cloned().unwrap_or_default(),
             ),
+            "drop-files" => {
+                let paths: Vec<PathBuf> = message["paths"]
+                    .as_array()
+                    .map(|list| {
+                        list.iter()
+                            .filter_map(|v| v.as_str().map(PathBuf::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let tracks = session
+                    .desktop
+                    .core
+                    .lock()
+                    .map_err(|_| "Локальне сховище тимчасово недоступне".to_string())?
+                    .register_dropped_files(&paths);
+                if let Some(first) = tracks.first().cloned() {
+                    session.play(first, tracks);
+                } else {
+                    return Err("Не знайдено підтримуваних аудіофайлів (MP3, FLAC, WAV, M4A, OGG)".into());
+                }
+            }
             "caption" => {
                 crate::desktop_shell::configure_main_window(
                     message["dark"].as_bool().unwrap_or(true),
@@ -242,6 +263,22 @@ pub unsafe extern "C" fn sf_command(bytes: *const u8, length: usize) -> *mut c_c
         }
         Ok(json!({"ok": true}))
     })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sf_spectrum(out: *mut f32, len: usize) -> usize {
+    if out.is_null() || len == 0 {
+        return 0;
+    }
+    let Ok(lock) = runtime().try_lock() else {
+        return 0;
+    };
+    let Some(rt) = lock.as_ref() else {
+        return 0;
+    };
+    // SAFETY: caller guarantees `out` points to `len` writable `f32` elements.
+    let slice = std::slice::from_raw_parts_mut(out, len);
+    rt.session.audio.spectrum_snapshot(slice)
 }
 
 #[no_mangle]

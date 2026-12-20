@@ -394,9 +394,9 @@ class _ProfileEditorState extends State<ProfileEditor> {
                   padding: const EdgeInsets.only(top: 12),
                   child: Text(
                     error.tr(context),
-                    style: const TextStyle(
+                    style: TextStyle(
                       fontSize: 13,
-                      color: Color(0xffedb0a7),
+                      color: p.danger,
                     ),
                   ),
                 ),

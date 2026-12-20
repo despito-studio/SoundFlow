@@ -278,7 +278,12 @@ function matchesLanguage(track, lang) {
 }
 
 export class MediaProvider {
-  constructor(downloadDir,playbackDir=path.join(path.dirname(path.resolve(downloadDir)),'provider-audio')) { this.downloads=new DownloadQueue(this,path.resolve(downloadDir));this.audioCache=new AudioCache(this,path.resolve(playbackDir));this.scClient=null;this.scRaw=new Map();this.streams=new Map(); }
+  constructor(downloadDir,playbackDir=path.join(path.dirname(path.resolve(downloadDir)),'provider-audio'),dataDir=path.dirname(path.resolve(playbackDir))) {
+    this.dataDir=path.resolve(dataDir);
+    this.downloads=new DownloadQueue(this,path.resolve(downloadDir));
+    this.audioCache=new AudioCache(this,path.resolve(playbackDir));
+    this.scClient=null;this.scRaw=new Map();this.streams=new Map();
+  }
   async youtube() {
     if(!this.ytPromise)this.ytPromise=Innertube.create({lang:'en',location:'US',fetch:providerFetch}).catch(e=>{this.ytPromise=null;throw e;});
     return this.ytPromise;
@@ -286,17 +291,38 @@ export class MediaProvider {
   async soundcloudClient(refresh=false) {
     if(refresh)this.scClient=null;
     if(!this.scClient)this.scClient=(async()=>{
+      const cacheFile=path.join(this.dataDir,'sc-client.json');
+      if(!refresh) {
+        try {
+          const saved=JSON.parse(await fs.readFile(cacheFile,'utf8'));
+          if(saved?.id && /^[A-Za-z0-9]{32}$/.test(saved.id) && Date.now()-number(saved.time)<24*60*60*1000) return saved.id;
+        } catch {}
+      }
       const html=await getText('https://soundcloud.com/',{headers:SC_HEADERS});
       const scripts=[...html.matchAll(/https:\/\/a-v2\.sndcdn\.com\/[^"\s]+\.js/g)].map(m=>m[0]).slice(-16).reverse();
-      for(const script of scripts) { const js=await getText(script,{headers:SC_HEADERS});const id=js.match(/client_id:"([A-Za-z0-9]{32})"/)?.[1];if(id)return id; }
+      for(const script of scripts) {
+        const js=await getText(script,{headers:SC_HEADERS});
+        const id=js.match(/client_id:"([A-Za-z0-9]{32})"/)?.[1];
+        if(id) {
+          fs.mkdir(this.dataDir,{recursive:true}).then(()=>fs.writeFile(cacheFile,JSON.stringify({id,time:Date.now()}))).catch(()=>{});
+          return id;
+        }
+      }
       throw new ProviderError('SoundCloud змінив публічний API. Спробуйте пізніше.');
     })().catch(e=>{this.scClient=null;throw e;});
     return this.scClient;
   }
   async scAPI(endpoint,params={},signal) {
-    const url=new URL(`https://api-v2.soundcloud.com/${endpoint.replace(/^\//,'')}`);
-    for(const [key,value] of Object.entries({...params,client_id:await this.soundcloudClient()}))url.searchParams.set(key,String(value));
-    return getJSON(url,{headers:SC_HEADERS,signal});
+    const request=async(refresh)=>{
+      const url=new URL(`https://api-v2.soundcloud.com/${endpoint.replace(/^\//,'')}`);
+      for(const [key,value] of Object.entries({...params,client_id:await this.soundcloudClient(refresh)}))url.searchParams.set(key,String(value));
+      return getJSON(url,{headers:SC_HEADERS,signal});
+    };
+    try { return await request(false); }
+    catch(e) {
+      if(/HTTP (401|403)\b/.test(e?.message||'') && !signal?.aborted) return request(true);
+      throw e;
+    }
   }
   rememberSC(raw) { if(raw?.id) { if(this.scRaw.size>=256)this.scRaw.delete(this.scRaw.keys().next().value);this.scRaw.set(raw.permalink_url,raw); }return scTrack(raw); }
   async homeFeed(seeds=[],refresh=false) {
@@ -403,46 +429,139 @@ export class MediaProvider {
     if(!basic?.title)throw new ProviderError('Пісня YouTube недоступна.');
     return {...trackBase('youtube',ref.id,basic.title,basic.author,basic.duration,basic.thumbnail?.at(-1)?.url||`https://i.ytimg.com/vi/${ref.id}/hqdefault.jpg`,ref.url),is_live:!!basic.is_live,downloadable:!basic.is_live};
   }
+  async youtubeStreamById(videoId,signal) {
+    const yt=await this.youtube();let last;
+    // Pass 1: race the fastest adaptive audio-only MP4 clients in parallel.
+    const tryAdaptive=async(client)=>{
+      const info=await yt.getBasicInfo(videoId,{client});signal?.throwIfAborted();
+      if(info.playability_status?.status!=='OK' || info.basic_info.is_live)throw new ProviderError('Ця пісня недоступна для аудіовідтворення.');
+      const formats=(info.streaming_data?.adaptive_formats||[]).filter(f=>f.has_audio&&!f.has_video&&f.mime_type?.startsWith('audio/mp4')&&(f.url||f.signature_cipher||f.cipher)&&!f.drm_families?.length);
+      formats.sort((a,b)=>b.bitrate-a.bitrate);
+      if(!formats.length)throw new ProviderError('YouTube не надав прямий аудіопотік.');
+      const f=formats[0];const url=await f.decipher(yt.session.player);networkURL(url);
+      // Probe beyond the initial prefix to reject PoToken/preview-only adaptive URLs.
+      const size=number(f.content_length);
+      const offset=size>2048?Math.min(2097152,size-1024):0;
+      const probe=await providerFetch(url,{headers:{range:`bytes=${offset}-${offset+15}`},signal});await probe.body?.cancel();
+      return {url,ext:'m4a',mime:f.mime_type.split(';')[0],size,hls:false,singleStream:false,source:'youtube'};
+    };
+    try {
+      return await Promise.any(['YTMUSIC','TV_SIMPLY','IOS'].map(tryAdaptive));
+    } catch(agg) {
+      if(signal?.aborted)throw signal.reason||new Error('Aborted');
+      last=agg?.errors?.[0]||agg;
+    }
+    // Pass 2: fallback to ANDROID/muxed MP4 (itag=18 with AAC audio) for PoToken-gated videos.
+    for(const client of ['ANDROID','YTMUSIC','TV_SIMPLY']) {
+      try {
+        const info=await yt.getBasicInfo(videoId,{client});signal?.throwIfAborted();
+        if(info.playability_status?.status!=='OK' || info.basic_info.is_live)continue;
+        const muxed=(info.streaming_data?.formats||[]).filter(f=>f.has_audio&&f.mime_type?.startsWith('video/mp4')&&(f.url||f.signature_cipher||f.cipher)&&!f.drm_families?.length);
+        if(!muxed.length)continue;
+        const f=muxed[0];const url=await f.decipher(yt.session.player);networkURL(url);
+        const probe=await providerFetch(url,{headers:{range:'bytes=0-1023'},signal});
+        const rangeTotal=Number(probe.headers.get('content-range')?.split('/')[1]||0);
+        await probe.body?.cancel();
+        return {url,ext:'m4a',mime:'audio/mp4',size:number(f.content_length)||rangeTotal||0,hls:false,singleStream:true,source:'youtube'};
+      } catch(e) { last=e;if(signal?.aborted)throw e; }
+    }
+    throw last||new ProviderError('YouTube не надав аудіопотік.');
+  }
+  async youtubeFallbackForSoundCloud(raw,track,signal) {
+    const artist=text(raw?.user?.username||track?.artist||'',100);
+    const title=text(raw?.title||track?.title||'',150);
+    const query=`${artist} ${title}`.trim();
+    if(!query)return null;
+    const expectedSec=Math.max(0,number(raw?.full_duration||raw?.duration)/1000 || number(track?.duration));
+    try {
+      const candidates=await this.search(`${query} audio`,'youtube',5);
+      signal?.throwIfAborted();
+      const sorted=[...candidates].filter(c=>c && !c.is_live).sort((a,b)=>{
+        if(!expectedSec)return 0;
+        const da=a.duration>0?Math.abs(a.duration-expectedSec):9999;
+        const db=b.duration>0?Math.abs(b.duration-expectedSec):9999;
+        return da-db;
+      });
+      for(const candidate of sorted.slice(0,2)) {
+        try {
+          const ytRef=canonicalURL(candidate.url||candidate.source_url);
+          if(ytRef.source==='youtube')return await this.youtubeStreamById(ytRef.id,signal);
+        } catch(e) { if(signal?.aborted)throw e; }
+      }
+    } catch(e) { if(signal?.aborted)throw e; }
+    return null;
+  }
   async stream(track,refresh=false,signal) {
     if(!track || typeof track!=='object')invalid('Некоректна пісня.');
     const ref=canonicalURL(track.url||track.source_url);if(ref.source==='spotify')throw new ProviderError('Спочатку оберіть відповідну пісню YouTube або SoundCloud.','match_required');
     const cached=this.streams.get(ref.url);if(!refresh && cached && cached.expires>Date.now())return cached;
     signal?.throwIfAborted();let media;
     if(ref.source==='youtube') {
-      const yt=await this.youtube();let last;
-      // Public iOS audio URLs are currently progressive; other clients may expose SABR only.
-      for(const client of ['TV_SIMPLY','YTMUSIC','VISIONOS','IOS']) {
-        try {
-          const info=await yt.getBasicInfo(ref.id,{client});signal?.throwIfAborted();
-          if(info.playability_status?.status!=='OK' || info.basic_info.is_live)throw new ProviderError('Ця пісня недоступна для аудіовідтворення.');
-          const formats=(info.streaming_data?.adaptive_formats||[]).filter(f=>f.has_audio&&!f.has_video&&f.mime_type.startsWith('audio/mp4')&&(f.url||f.signature_cipher||f.cipher)&&!f.drm_families?.length);
-          formats.sort((a,b)=>(Number(b.mime_type.startsWith('audio/mp4'))-Number(a.mime_type.startsWith('audio/mp4'))) || b.bitrate-a.bitrate);
-          if(!formats.length)throw new ProviderError('YouTube не надав прямий аудіопотік.');
-          const f=formats[0];const url=await f.decipher(yt.session.player);networkURL(url);
-          // A prefix alone is insufficient: some clients only grant a short preview.
-          const offset=Math.max(0,Math.min(2097152,number(f.content_length)-1024));
-          const probe=await providerFetch(url,{headers:{range:`bytes=${offset}-${offset+15}`},signal});await probe.body?.cancel();
-          media={url,ext:f.mime_type.includes('mp4')?'m4a':'webm',mime:f.mime_type.split(';')[0],size:f.content_length||0,hls:false};break;
-        } catch(e) { last=e;if(signal?.aborted)throw e; }
-      }
-      if(!media)throw last;
+      media=await this.youtubeStreamById(ref.id,signal);
     } else {
       const raw=this.scRaw.get(ref.url)||await this.scAPI('resolve',{url:ref.url},signal);
-      if(raw.policy!=='ALLOW')throw new ProviderError('SoundCloud не дозволяє відтворення цієї пісні.');
       this.rememberSC(raw);
-      const transcodings=(raw.media?.transcodings||[]).filter(t=>['audio/mpeg','audio/mp4'].some(m=>t.format?.mime_type?.startsWith(m)));
-      transcodings.sort((a,b)=>Number(b.format.protocol==='progressive')-Number(a.format.protocol==='progressive') || Number(b.format.mime_type.startsWith('audio/mpeg'))-Number(a.format.mime_type.startsWith('audio/mpeg')));
-      let last;
-      for(const t of transcodings) {
-        try { const url=networkURL(t.url);url.searchParams.set('client_id',await this.soundcloudClient());if(raw.track_authorization)url.searchParams.set('track_authorization',raw.track_authorization);
-          const result=await getJSON(url,{headers:SC_HEADERS,signal});networkURL(result.url);
-          media={url:result.url,ext:t.format.mime_type.startsWith('audio/mp4')?'m4a':'mp3',mime:t.format.mime_type.split(';')[0],size:0,hls:t.format.protocol==='hls'};break;
-        }catch(e){last=e;if(signal?.aborted)throw e;}
+      // Many popular SoundCloud tracks are Go+ SNIP/MONETIZE (30s preview only) or BLOCK.
+      // Automatically resolve the full song via YouTube before falling back to SoundCloud preview.
+      if(raw.policy!=='ALLOW') {
+        media=await this.youtubeFallbackForSoundCloud(raw,track,signal);
+        if(!media && raw.policy==='BLOCK')throw new ProviderError('SoundCloud не дозволяє відтворення цієї пісні.');
       }
-      if(!media)throw last||new ProviderError('SoundCloud не надав аудіопотік.');
+      if(!media) {
+        const transcodings=(raw.media?.transcodings||[]).filter(t=>{
+          const proto=String(t.format?.protocol||'').toLowerCase();
+          const preset=String(t.preset||'').toLowerCase();
+          const mime=String(t.format?.mime_type||'').toLowerCase();
+          if(proto.includes('encrypted') || preset.includes('encrypted'))return false;
+          if(proto!=='progressive' && proto!=='hls')return false;
+          return ['audio/mpeg','audio/mp4'].some(m=>mime.startsWith(m));
+        });
+        transcodings.sort((a,b)=>Number(b.format.protocol==='progressive')-Number(a.format.protocol==='progressive') || Number(b.format.mime_type.startsWith('audio/mpeg'))-Number(a.format.mime_type.startsWith('audio/mpeg')));
+        let last;
+        for(const t of transcodings) {
+          try {
+            const fetchTranscoding=async(forceRefresh)=>{
+              const url=networkURL(t.url);url.searchParams.set('client_id',await this.soundcloudClient(forceRefresh));
+              if(raw.track_authorization)url.searchParams.set('track_authorization',raw.track_authorization);
+              return getJSON(url,{headers:SC_HEADERS,signal});
+            };
+            let result;
+            try { result=await fetchTranscoding(false); }
+            catch(e) { if(/HTTP (401|403)\b/.test(e?.message||'') && !signal?.aborted) result=await fetchTranscoding(true); else throw e; }
+            networkURL(result.url);
+            media={url:result.url,ext:t.format.mime_type.startsWith('audio/mp4')?'m4a':'mp3',mime:t.format.mime_type.split(';')[0],size:0,hls:t.format.protocol==='hls',singleStream:false,source:'soundcloud'};break;
+          }catch(e){last=e;if(signal?.aborted)throw e;}
+        }
+        // SoundCloud increasingly serves only DRM-encrypted (cbcs/ctr-encrypted-hls) streams for many tracks.
+        // Fall back seamlessly to the matching full YouTube audio stream whenever no unencrypted stream exists.
+        if(!media) {
+          media=await this.youtubeFallbackForSoundCloud(raw,track,signal);
+        }
+        if(!media)throw last||new ProviderError('SoundCloud не надав незашифрований аудіопотік.');
+      }
     }
     signal?.throwIfAborted();media.expires=Date.now()+5*60*1000;
     if(this.streams.size>=128)this.streams.delete(this.streams.keys().next().value);this.streams.set(ref.url,media);return media;
+  }
+  async playbackSource(track) {
+    if(track?.matched_from && track.match_confirmed!==true)throw new ProviderError('Підтвердьте вибрану відповідність Spotify.','match_required');
+    const ref=canonicalURL(track?.url||track?.source_url);
+    if(ref.source==='spotify')throw new ProviderError('Спочатку оберіть відповідну пісню YouTube або SoundCloud.','match_required');
+    // 1. Instant local disk cache hit (~1 ms).
+    const cached=await this.audioCache.getCached(ref.url);
+    if(cached)return {kind:'file',path:cached};
+    // 2. Resolve direct stream metadata.
+    const media=await this.stream(track,false);
+    const mediaSource=media.source||ref.source;
+    // 3. Use Rust ProgressiveReader for streamable formats (YouTube MP4 with faststart moov@28, SoundCloud progressive MP3)
+    //    so even 60-minute mixes start playing after the first ~256 KiB (~0.5-1.2s instead of 30s).
+    const progressiveEligible=!media.hls && (mediaSource==='youtube' || media.ext==='mp3');
+    if(progressiveEligible) {
+      return {kind:'stream',url:media.url,size:media.size||0,chunked:mediaSource==='youtube' && !media.singleStream && media.size>0,sc_headers:mediaSource==='soundcloud',cache_key:ref.url};
+    }
+    // 4. HLS and muxed MP4 fallback use our fast parallel AudioCache downloader.
+    const filePath=await this.audioCache.get(track);
+    return {kind:'file',path:filePath};
   }
   async importProfile(source,identifier) {
     source=text(source,30).toLowerCase();identifier=text(identifier,2000);
@@ -680,8 +799,15 @@ export class MediaProvider {
     const history = Array.isArray(context.history) ? context.history : [];
     const excludeIds = new Set([
       ...(Array.isArray(context.exclude_ids) ? context.exclude_ids : []),
-      ...tracks.map(t => t.id)
+      ...tracks.map(t => t?.id),
+      ...history.map(t => t?.id)
     ].filter(Boolean));
+    const excludedTitles = new Set([
+      ...(Array.isArray(context.exclude_titles) ? context.exclude_titles : [])
+        .map(v => cleanSongTitle(v).toLowerCase()),
+      ...tracks.map(t => cleanSongTitle(t?.title || '').toLowerCase()),
+      ...history.map(t => cleanSongTitle(t?.title || '').toLowerCase())
+    ].filter(t => t.length >= 3));
     const seed = Number(context.seed) || 0;
 
     // 1. Gather text corpus and determine language & theme
@@ -693,96 +819,109 @@ export class MediaProvider {
     const lang = context.preferred_language || detectLanguage(sampleTexts);
     const theme = context.preferred_theme || detectTheme(sampleTexts);
 
-    // 2. Identify artists from playlist
-    const artists = [...new Set(tracks.map(t => text(t.artist, 100)).filter(a => a && a !== 'YouTube' && a !== 'SoundCloud' && a !== 'Spotify'))];
+    // 2. Identify distinct artists from queue + history
+    const artists = [...new Set([...tracks, ...history].map(t => text(t?.artist, 100)).filter(a => a && a !== 'YouTube' && a !== 'SoundCloud' && a !== 'Spotify'))];
 
-    // 3. Known songs for covers / alternate authors ("можуть повторюватись пісні які ти вже слухав але від разних авторів")
-    const listenedSongs = [...history, ...tracks]
-      .filter(t => t && t.title)
-      .map(t => ({
-        original_title: cleanSongTitle(t.title),
-        original_artist: text(t.artist, 100).toLowerCase()
-      }))
-      .filter(s => s.original_title.length >= 3);
-
-    // 4. SoundCloud Station logic (SoundCloud Related API)
+    // 3. Gather fresh candidates from SoundCloud Related API + varied artist/genre discovery
     const rawCandidates = [];
 
-    // Identify seed track (current track or last played track)
-    const seedTrack = context.current_track || tracks[tracks.length - 1 - (seed % Math.max(1, tracks.length))] || tracks[0];
-    let scId = null;
-    if (seedTrack) {
-      if (typeof seedTrack.id === 'string' && seedTrack.id.startsWith('sc_')) {
-        scId = seedTrack.id.replace(/^sc_/, '');
-      } else if (seedTrack.url && seedTrack.url.includes('soundcloud.com')) {
+    // Rotate seed tracks across queue/history so consecutive rounds don't pull the exact same related pool.
+    const seedPool = [
+      ...(context.current_track ? [context.current_track] : []),
+      ...tracks.slice(-8).reverse(),
+      ...history.slice(0, 8)
+    ].filter(Boolean);
+    const seedTrack = seedPool.length > 0 ? seedPool[seed % seedPool.length] : null;
+    const altSeedTrack = seedPool.length > 1 ? seedPool[(seed + 2) % seedPool.length] : null;
+
+    const collectScRelated = async (baseTrack) => {
+      if (!baseTrack) return;
+      let scId = null;
+      if (typeof baseTrack.id === 'string' && baseTrack.id.startsWith('sc_')) {
+        scId = baseTrack.id.replace(/^sc_/, '');
+      } else if (baseTrack.url && baseTrack.url.includes('soundcloud.com')) {
         try {
-          const ref = canonicalURL(seedTrack.url);
+          const ref = canonicalURL(baseTrack.url);
           if (ref.source === 'soundcloud') scId = ref.id;
         } catch {}
       }
-      if (!scId && seedTrack.title) {
+      if (!scId && baseTrack.title) {
         try {
-          const found = await this.scAPI('search/tracks', { q: `${seedTrack.title} ${seedTrack.artist || ''}`, limit: 1 });
+          const found = await this.scAPI('search/tracks', { q: `${baseTrack.title} ${baseTrack.artist || ''}`, limit: 1 });
           scId = found?.collection?.[0]?.id;
         } catch {}
       }
+      if (scId) {
+        try {
+          const relatedRes = await this.scAPI(`tracks/${scId}/related`, { limit: 25 });
+          const relatedTracks = (relatedRes?.collection || []).map(t => this.rememberSC(t)).filter(Boolean);
+          rawCandidates.push(...relatedTracks);
+        } catch {}
+      }
+    };
+
+    await collectScRelated(seedTrack);
+    if (altSeedTrack && altSeedTrack.id !== seedTrack?.id) {
+      await collectScRelated(altSeedTrack);
     }
 
-    if (scId) {
+    // 4. Fresh tracks from rotating artists and theme discovery (never re-searching already-heard song titles!)
+    if (artists.length > 0) {
+      const artist = artists[seed % artists.length];
       try {
-        const relatedRes = await this.scAPI(`tracks/${scId}/related`, { limit: 20 });
-        const relatedTracks = (relatedRes?.collection || []).map(t => this.rememberSC(t)).filter(Boolean);
-        rawCandidates.push(...relatedTracks);
+        const artistRes = await this.scAPI('search/tracks', { q: artist, limit: 12, offset: (seed % 3) * 8 });
+        const artistTracks = (artistRes?.collection || []).map(t => this.rememberSC(t)).filter(Boolean);
+        rawCandidates.push(...artistTracks);
       } catch {}
     }
 
-    // 5. Covers and alternate authors on SoundCloud ("можуть повторюватись пісні які ти вже слухав але від разних авторів")
-    if (listenedSongs.length > 0) {
-      const listened = listenedSongs[seed % listenedSongs.length];
-      if (listened?.original_title) {
-        try {
-          const coverSearch = await this.scAPI('search/tracks', { q: `${listened.original_title} cover`, limit: 6 });
-          const coverTracks = (coverSearch?.collection || []).map(t => this.rememberSC(t)).filter(Boolean);
-          rawCandidates.push(...coverTracks);
-        } catch {}
-        try {
-          const titleSearch = await this.scAPI('search/tracks', { q: listened.original_title, limit: 6 });
-          const titleTracks = (titleSearch?.collection || []).map(t => this.rememberSC(t)).filter(Boolean);
-          rawCandidates.push(...titleTracks);
-        } catch {}
-      }
-    }
-
-    // 6. Artist & Genre tracks on SoundCloud
+    // 5. YouTube fresh discovery fallback/supplement
     if (rawCandidates.length < count * 2) {
-      if (artists.length > 0) {
-        const artist = artists[seed % artists.length];
-        try {
-          const artistRes = await this.scAPI('search/tracks', { q: artist, limit: 8 });
-          const artistTracks = (artistRes?.collection || []).map(t => this.rememberSC(t)).filter(Boolean);
-          rawCandidates.push(...artistTracks);
-        } catch {}
-      }
-    }
-
-    // 7. YouTube fallback if SoundCloud provided few candidates
-    if (rawCandidates.length < count) {
       try {
-        let ytQuery = '';
-        if (seedTrack) ytQuery = `${seedTrack.title} ${seedTrack.artist} audio`;
-        else if (artists.length > 0) ytQuery = `${artists[0]} music`;
-        else ytQuery = `${theme} music`;
-        const ytTracks = await this.search(ytQuery, 'youtube', 10);
+        const themeQueries = {
+          depressive: ['sad indie post punk', 'dark melancholic music', 'doomer playlist songs'],
+          phonk: ['drift phonk tracks', 'brazilian phonk bass', 'aggressive phonk'],
+          rock: ['alternative rock hits', 'indie rock songs', 'modern rock tracks'],
+          rap: ['underground rap tracks', 'hip hop beats vocal', 'new rap songs'],
+          chill: ['chill indie vibes', 'night drive music', 'ambient electronic'],
+          pop: ['indie pop tracks', 'synth pop songs', 'electronic pop'],
+          general: ['indie music tracks', 'new music discovery', 'electronic vocal']
+        };
+        const pool = themeQueries[theme] || themeQueries.general;
+        const pickedArtist = artists.length > 0 ? artists[(seed + 1) % artists.length] : '';
+        const ytQuery = pickedArtist ? `${pickedArtist} mix` : pool[seed % pool.length];
+        const ytTracks = await this.search(ytQuery, 'youtube', 14);
         rawCandidates.push(...ytTracks);
       } catch {}
     }
 
-    // 8. Filter and Deduplicate candidates
+    // 6. Strict deduplication by ID, normalized title, and artist cap
     const candidates = [];
     const seenCandidateIds = new Set(excludeIds);
-    const seenTitles = new Set();
+    const seenTitles = new Set(excludedTitles);
+    const artistCounts = new Map();
 
-    for (const track of rawCandidates) {
+    const matchesExistingTitle = (cleaned) => {
+      if (!cleaned) return true;
+      if (seenTitles.has(cleaned)) return true;
+      if (cleaned.length >= 6) {
+        for (const existing of seenTitles) {
+          if (existing.length >= 6 && (cleaned.includes(existing) || existing.includes(cleaned))) {
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    // Light deterministic shuffle of rawCandidates based on seed so order varies every round.
+    const ordered = [...rawCandidates];
+    for (let i = ordered.length - 1; i > 0; i--) {
+      const j = Math.abs((seed * 2654435761 + i * 2246822519) | 0) % (i + 1);
+      [ordered[i], ordered[j]] = [ordered[j], ordered[i]];
+    }
+
+    for (const track of ordered) {
       if (!track || !track.id || seenCandidateIds.has(track.id)) continue;
 
       // Language filter
@@ -791,28 +930,20 @@ export class MediaProvider {
       // Duration sanity check: reject < 45s (jingles/previews) or > 660s (11 min mixes)
       if (track.duration > 0 && (track.duration < 45 || track.duration > 660)) continue;
 
-      const cleanedTitle = cleanSongTitle(track.title);
-      let isDifferentAuthorCover = false;
-      for (const s of listenedSongs) {
-        if (cleanedTitle.includes(s.original_title) || s.original_title.includes(cleanedTitle)) {
-          const candArtist = text(track.artist, 100).toLowerCase();
-          if (s.original_artist && !candArtist.includes(s.original_artist) && !s.original_artist.includes(candArtist)) {
-            isDifferentAuthorCover = true;
-            break;
-          }
-        }
-      }
+      const cleanedTitle = cleanSongTitle(track.title).toLowerCase();
+      if (matchesExistingTitle(cleanedTitle)) continue;
 
-      if (!isDifferentAuthorCover && seenTitles.has(cleanedTitle)) continue;
+      const artistKey = text(track.artist, 80).toLowerCase();
+      if (artistKey && (artistCounts.get(artistKey) || 0) >= 2) continue;
 
       seenTitles.add(cleanedTitle);
       seenCandidateIds.add(track.id);
+      if (artistKey) artistCounts.set(artistKey, (artistCounts.get(artistKey) || 0) + 1);
       candidates.push({
         ...track,
         is_radio_recommendation: true,
         detected_language: lang,
-        detected_theme: theme,
-        is_different_author_cover: isDifferentAuthorCover
+        detected_theme: theme
       });
 
       if (candidates.length >= count) break;
@@ -821,7 +952,7 @@ export class MediaProvider {
     return candidates.slice(0, count);
   }
   async dispatch(method,args=[]) {
-    const arity={ping:0,search:3,get_home_feed:2,get_creator_profile:1,get_profile_assets:1,get_discover_tracks:1,resolve_direct_url:1,get_stream:2,get_playback_file:1,get_similar_tracks:3,get_infinite_recommendations:2,match_spotify_track:3,import_external_profile:2,download_track:1,get_downloads:0,get_download_job:1,cancel_download:1,detect_connected_accounts:2};
+    const arity={ping:0,search:3,get_home_feed:2,get_creator_profile:1,get_profile_assets:1,get_discover_tracks:1,resolve_direct_url:1,get_stream:2,get_playback_file:1,get_playback_source:1,prefetch_playback_file:1,get_similar_tracks:3,get_infinite_recommendations:2,match_spotify_track:3,import_external_profile:2,download_track:1,get_downloads:0,get_download_job:1,cancel_download:1,detect_connected_accounts:2};
     if(!Object.hasOwn(arity,method))throw new ProviderError(`Unsupported provider method: ${text(method,100)}`,'unsupported_method');
     if(args.length>arity[method])invalid('Забагато аргументів методу.');
     switch(method) {
@@ -834,6 +965,8 @@ export class MediaProvider {
       case 'resolve_direct_url':return this.resolve(args[0]);
       case 'get_stream':{ const media=await this.stream(args[0],!!args[1]);if(media.hls)throw new ProviderError('Ця пісня SoundCloud має лише сегментований потік. Завантажте її для відтворення.','hls_download_required');return media.url; }
       case 'get_playback_file':return this.audioCache.get(args[0]);
+      case 'get_playback_source':return this.playbackSource(args[0]);
+      case 'prefetch_playback_file':this.audioCache.prefetch(args[0]);return true;
       case 'get_similar_tracks': {const track=args[0];if(!track||typeof track!=='object')invalid('Некоректна пісня.');const exclude=new Set([track.id,...(Array.isArray(args[2])?args[2]:[])]);return this.getInfiniteRecommendations({tracks:[track],exclude_ids:[...exclude],seed:0},limit(args[1],10,30));}
       case 'get_infinite_recommendations':return this.getInfiniteRecommendations(args[0],args[1]??16);
       case 'match_spotify_track': {const original=args[0];if(!original||canonicalURL(original.url||original.source_url).source!=='spotify')invalid('Потрібна пісня Spotify.');const found=await this.search(`${original.artist==='Spotify'?'':text(original.artist,150)} ${text(original.title,200)}`,args[1]||'all',limit(args[2],6,12));return found.map(t=>({...t,matched_from:{id:original.id,title:original.title,artist:original.artist,url:original.url,source:'spotify'},match_confirmed:false}));}
@@ -855,7 +988,7 @@ export function safeFilename(value) {
 const ACTIVE=new Set(['queued','downloading','processing','cancelling']);
 export class DownloadQueue {
   constructor(provider,root,{maxBytes=MAX_MEDIA_BYTES,cache=false}={}) { this.provider=provider;this.root=root;this.maxBytes=maxBytes;this.cache=cache;this.jobs=new Map();this.running=new Map();this.tasks=new Set();this.closed=false; }
-  public(job) { const {controller,...result}=job;return structuredClone(result); }
+  public(job) { const {controller,done,resolveDone,...result}=job;return structuredClone(result); }
   list() { return [...this.jobs.values()].reverse().map(j=>this.public(j)); }
   get(id) { const job=this.jobs.get(text(id,100));return job?this.public(job):null; }
   enqueue(track) {
@@ -868,15 +1001,20 @@ export class DownloadQueue {
     for(const job of this.jobs.values())if(job.url===ref.url && ACTIVE.has(job.status))return {success:true,job:this.public(job),duplicate:true};
     if([...this.jobs.values()].filter(j=>ACTIVE.has(j.status)).length>=25)throw new ProviderError('Черга завантажень заповнена.');
     const now=Date.now()/1000;const normalized={id:text(track.id,100),title:text(track.title),artist:text(track.artist),thumbnail:text(track.thumbnail,2000),duration:Math.max(0,number(track.duration)),source:ref.source,url:ref.url,...(track.matched_from?{matched_from:structuredClone(track.matched_from)}:{})};
-    const job={id:randomUUID(),status:'queued',progress:0,downloaded_bytes:0,total_bytes:0,speed:0,eta:null,created_at:now,updated_at:now,track:normalized,title:normalized.title,source:ref.source,url:ref.url,path:null,file_path:null,filename:null,format:null,error:null,controller:new AbortController()};
+    let resolveDone;const done=new Promise(r=>{resolveDone=r;});
+    const job={id:randomUUID(),status:'queued',progress:0,downloaded_bytes:0,total_bytes:0,speed:0,eta:null,created_at:now,updated_at:now,track:normalized,title:normalized.title,source:ref.source,url:ref.url,path:null,file_path:null,filename:null,format:null,error:null,controller:new AbortController(),done,resolveDone};
     this.jobs.set(job.id,job);while(this.jobs.size>50){const old=[...this.jobs.values()].find(j=>!ACTIVE.has(j.status));if(!old)break;this.jobs.delete(old.id);}
     const result={success:true,job:this.public(job)};queueMicrotask(()=>this.pump());return result;
   }
   cancel(id) {
     const job=this.jobs.get(text(id,100));if(!job)return {success:false,error:'Завантаження не знайдено.'};
     if(!ACTIVE.has(job.status))return {success:job.status==='cancelled',job:this.public(job)};
-    job.status=job.status==='queued'?'cancelled':'cancelling';job.updated_at=Date.now()/1000;job.controller.abort();return {success:true,job:this.public(job)};
+    const wasQueued=job.status==='queued';
+    job.status=wasQueued?'cancelled':'cancelling';job.updated_at=Date.now()/1000;job.controller.abort();
+    if(wasQueued)job.resolveDone?.();
+    return {success:true,job:this.public(job)};
   }
+  waitFor(id) { return this.jobs.get(text(id,100))?.done||Promise.resolve(); }
   pump() {
     if(this.closed)return;
     for(const job of this.jobs.values())if(job.status==='queued' && this.running.size<2) {
@@ -889,45 +1027,125 @@ export class DownloadQueue {
     const update=()=>{job.updated_at=Date.now()/1000;job.speed=Math.round(job.downloaded_bytes/Math.max(1,(Date.now()-started)/1000));job.eta=job.total_bytes&&job.speed?Math.max(0,(job.total_bytes-job.downloaded_bytes)/job.speed):null;};
     try {
       job.status='downloading';await fs.mkdir(this.root,{recursive:true});
-      const root=await fs.realpath(this.root);const media=await this.provider.stream(job.track,false,signal);signal.throwIfAborted();
-      const basename=`${this.cache?'sf-audio':safeFilename(`${job.track.artist} - ${job.track.title}`)}-${job.id}.${media.ext}`;
-      finalPath=path.join(root,basename);temporary=`${finalPath}.part`;job.format=media.ext;
-      const file=await fs.open(temporary,'wx');
+      const root=await fs.realpath(this.root);
+      const executeDownload=async(forceRefresh)=>{
+        const media=await this.provider.stream(job.track,forceRefresh,signal);signal.throwIfAborted();
+        const mediaSource=media.source||job.source;
+        const basename=`${this.cache?'sf-audio':safeFilename(`${job.track.artist} - ${job.track.title}`)}-${job.id}.${media.ext}`;
+        finalPath=path.join(root,basename);temporary=`${finalPath}.part`;job.format=media.ext;
+        job.downloaded_bytes=0;job.total_bytes=media.size||0;
+        const file=await fs.open(temporary,'w');
+        try {
+          const writeBufferAt=async(buf,position)=>{
+            let written=0;
+            while(written<buf.length){
+              const result=position==null?await file.write(buf,written):await file.write(buf,written,buf.length-written,position+written);
+              if(!result.bytesWritten)throw new ProviderError('Не вдалося записати аудіофайл.');
+              written+=result.bytesWritten;
+            }
+          };
+          const writeResponse=async(url,index,total,range)=>{
+            const headers={...(mediaSource==='soundcloud'?SC_HEADERS:{}),...(range?{range:`bytes=${range.start}-${range.end}`}:{})};
+            const response=await providerFetch(url,{signal,headers});
+            const bytes=number(response.headers.get('content-length'));
+            if(total===1)job.total_bytes=bytes||media.size||0;
+            if(range && response.status!==206)throw new ProviderError('YouTube не надав запитану частину аудіофайлу.');
+            if(bytes>this.maxBytes)throw new ProviderError('Пісня завелика для завантаження.');
+            let received=0;
+            for await(const chunk of response.body) {
+              signal.throwIfAborted();if(job.downloaded_bytes+chunk.length>this.maxBytes)throw new ProviderError('Пісня завелика для завантаження.');
+              await writeBufferAt(chunk,range?range.start+received:null);
+              job.downloaded_bytes+=chunk.length;received+=chunk.length;
+              job.progress=job.total_bytes?Math.min(99,job.downloaded_bytes/job.total_bytes*100):Math.min(99,(index+.5)/total*100);update();
+            }
+            if(range && received!==range.end-range.start+1)throw new ProviderError('YouTube повернув неповний аудіофрагмент.');
+            if(total>1)job.progress=Math.min(99,(index+1)/total*100);
+          };
+          if(media.hls) {
+            let playlistUrl=media.url;
+            let playlist=await getText(playlistUrl,{signal,headers:SC_HEADERS});
+            if(/#EXT-X-STREAM-INF/.test(playlist)) {
+              const variant=playlist.split(/\r?\n/).find(line=>line.trim()&&!line.startsWith('#'));
+              if(!variant)throw new ProviderError('Непідтримуваний сегментований потік.');
+              playlistUrl=String(networkURL(new URL(variant.trim(),playlistUrl)));
+              playlist=await getText(playlistUrl,{signal,headers:SC_HEADERS});
+            }
+            if(/#EXT-X-KEY:.*METHOD=(?!NONE)/.test(playlist))throw new ProviderError('Зашифровані потоки не підтримуються.');
+            const urls=[];const init=playlist.match(/#EXT-X-MAP:URI="([^"]+)"/)?.[1];if(init)urls.push(String(networkURL(new URL(init,playlistUrl))));
+            for(const line of playlist.split(/\r?\n/))if(line.trim() && !line.startsWith('#'))urls.push(String(networkURL(new URL(line.trim(),playlistUrl))));
+            if(!urls.length||urls.length>4000 || /#EXT-X-STREAM-INF|#EXT-X-BYTERANGE/.test(playlist))throw new ProviderError('Непідтримуваний сегментований потік.');
+            // Fetch HLS segments in ordered parallel batches of 8 for ~5x faster startup.
+            const batchSize=8;
+            for(let start=0;start<urls.length;start+=batchSize) {
+              const batch=urls.slice(start,start+batchSize);
+              const buffers=await Promise.all(batch.map(async segUrl=>{
+                const response=await providerFetch(segUrl,{signal,headers:SC_HEADERS});
+                return boundedBody(response,16*1024*1024);
+              }));
+              for(let j=0;j<buffers.length;j++) {
+                signal.throwIfAborted();
+                const buf=buffers[j];
+                if(job.downloaded_bytes+buf.length>this.maxBytes)throw new ProviderError('Пісня завелика для завантаження.');
+                await writeBufferAt(buf,null);
+                job.downloaded_bytes+=buf.length;
+                job.progress=Math.min(99,(start+j+1)/urls.length*100);update();
+              }
+            }
+          } else if(mediaSource==='youtube' && !media.singleStream && media.size>0) {
+            if(media.size>this.maxBytes)throw new ProviderError('Пісня завелика для завантаження.');
+            job.total_bytes=media.size;
+            // 1 MiB chunks with up to 4 concurrent range downloads (~4-5x faster than sequential 256 KiB).
+            const chunkSize=1024*1024;
+            const total=Math.ceil(media.size/chunkSize);
+            let nextIndex=0;
+            const worker=async()=>{
+              while(true) {
+                signal.throwIfAborted();
+                const i=nextIndex++;
+                if(i>=total)return;
+                const start=i*chunkSize;
+                const end=Math.min(media.size-1,(i+1)*chunkSize-1);
+                const response=await providerFetch(media.url,{signal,headers:{range:`bytes=${start}-${end}`}});
+                if(response.status!==206)throw new ProviderError('YouTube не надав запитану частину аудіофайлу.');
+                let received=0;
+                for await(const chunk of response.body) {
+                  signal.throwIfAborted();
+                  if(job.downloaded_bytes+chunk.length>this.maxBytes)throw new ProviderError('Пісня завелика для завантаження.');
+                  await writeBufferAt(chunk,start+received);
+                  job.downloaded_bytes+=chunk.length;received+=chunk.length;
+                  job.progress=Math.min(99,job.downloaded_bytes/media.size*100);update();
+                }
+                if(received!==end-start+1)throw new ProviderError('YouTube повернув неповний аудіофрагмент.');
+              }
+            };
+            await Promise.all(Array.from({length:Math.min(4,total)},()=>worker()));
+            if(job.downloaded_bytes!==media.size)throw new ProviderError('YouTube повернув неповний аудіофайл.');
+          } else await writeResponse(media.url,0,1);
+          signal.throwIfAborted();if(job.downloaded_bytes<128)throw new ProviderError('Медіасервіс повернув порожній аудіофайл.');
+          job.status='processing';update();
+          if(!this.cache)await file.sync();
+        } finally { await file.close(); }
+      };
       try {
-        const writeResponse=async(url,index,total,range)=>{
-          const headers={...(job.source==='soundcloud'?SC_HEADERS:{}),...(range?{range:`bytes=${range.start}-${range.end}`}:{})};
-          const response=await providerFetch(url,{signal,headers});
-          const bytes=number(response.headers.get('content-length'));
-          if(total===1)job.total_bytes=bytes||media.size||0;
-          if(range && response.status!==206)throw new ProviderError('YouTube не надав запитану частину аудіофайлу.');
-          if(bytes>this.maxBytes)throw new ProviderError('Пісня завелика для завантаження.');
-          let received=0;
-          for await(const chunk of response.body) {
-            signal.throwIfAborted();if(job.downloaded_bytes+chunk.length>this.maxBytes)throw new ProviderError('Пісня завелика для завантаження.');
-            let written=0;while(written<chunk.length){const result=await file.write(chunk,written);if(!result.bytesWritten)throw new ProviderError('Не вдалося записати аудіофайл.');written+=result.bytesWritten;}
-            job.downloaded_bytes+=chunk.length;received+=chunk.length;
-            job.progress=job.total_bytes?Math.min(99,job.downloaded_bytes/job.total_bytes*100):Math.min(99,(index+.5)/total*100);update();
-          }
-          if(range && received!==range.end-range.start+1)throw new ProviderError('YouTube повернув неповний аудіофрагмент.');
-          if(total>1)job.progress=Math.min(99,(index+1)/total*100);
-        };
-        if(media.hls) {
-          const playlist=await getText(media.url,{signal,headers:SC_HEADERS});
-          if(/#EXT-X-KEY:.*METHOD=(?!NONE)/.test(playlist))throw new ProviderError('Зашифровані потоки не підтримуються.');
-          const urls=[];const init=playlist.match(/#EXT-X-MAP:URI="([^"]+)"/)?.[1];if(init)urls.push(String(networkURL(new URL(init,media.url))));
-          for(const line of playlist.split(/\r?\n/))if(line.trim() && !line.startsWith('#'))urls.push(String(networkURL(new URL(line.trim(),media.url))));
-          if(!urls.length||urls.length>4000 || /#EXT-X-STREAM-INF|#EXT-X-BYTERANGE/.test(playlist))throw new ProviderError('Непідтримуваний сегментований потік.');
-          for(let i=0;i<urls.length;i++)await writeResponse(urls[i],i,urls.length);
-        } else if(job.source==='youtube' && media.size>0) {
-          if(media.size>this.maxBytes)throw new ProviderError('Пісня завелика для завантаження.');
-          job.total_bytes=media.size;const chunkSize=256*1024;const total=Math.ceil(media.size/chunkSize);
-          for(let i=0;i<total;i++)await writeResponse(media.url,i,total,{start:i*chunkSize,end:Math.min(media.size-1,(i+1)*chunkSize-1)});
-          if(job.downloaded_bytes!==media.size)throw new ProviderError('YouTube повернув неповний аудіофайл.');
-        } else await writeResponse(media.url,0,1);
-        signal.throwIfAborted();if(job.downloaded_bytes<128)throw new ProviderError('Медіасервіс повернув порожній аудіофайл.');
-        job.status='processing';update();await file.sync();
-      } finally { await file.close(); }
+        await executeDownload(false);
+      } catch(error) {
+        if(!signal.aborted && /HTTP 403\b|YouTube не надав/.test(error?.message||'')) {
+          if(temporary){await fs.unlink(temporary).catch(()=>{});temporary=null;}
+          await executeDownload(true);
+        } else throw error;
+      }
       signal.throwIfAborted();
+      {
+        const probeBuf = Buffer.alloc(32);
+        const probeHandle = await fs.open(temporary, 'r');
+        try {
+          const { bytesRead } = await probeHandle.read(probeBuf, 0, 32, 0);
+          const head = probeBuf.subarray(0, bytesRead).toString('utf8').trimStart();
+          if (head.startsWith('#EXTM3U') || /^<!doctype|^<html/i.test(head)) {
+            throw new ProviderError('Медіасервіс повернув плейлист або сторінку замість аудіофайлу.');
+          }
+        } finally { await probeHandle.close(); }
+      }
       if((job.format==='m4a'||job.format==='mp4') && job.track?.duration > 0) {
         try {
           const headerBuf = Buffer.alloc(32768);
@@ -946,48 +1164,126 @@ export class DownloadQueue {
     } catch(error) {
       job.status=signal.aborted?'cancelled':'failed';job.error=signal.aborted?null:cleanError(error);update();
       if(temporary)await fs.unlink(temporary).catch(()=>{});
+    } finally {
+      job.resolveDone?.();
     }
   }
   async close() { this.closed=true;for(const job of this.jobs.values())if(ACTIVE.has(job.status))this.cancel(job.id);await Promise.allSettled([...this.tasks]); }
 }
 
 class AudioCache {
-  constructor(provider,root) { this.root=root;this.queue=new DownloadQueue(provider,root,{maxBytes:256*1024*1024,cache:true});this.paths=new Map();this.pending=new Map();this.serial=Promise.resolve(); }
+  constructor(provider,root) {
+    this.root=root;
+    this.indexFile=path.join(root,'index.json');
+    this.queue=new DownloadQueue(provider,root,{maxBytes:256*1024*1024,cache:true});
+    this.paths=new Map();this.pending=new Map();this.serial=Promise.resolve();
+    this.activeJobId=null;this.prefetchJobId=null;this.prefetchUrl=null;this.indexLoaded=false;
+  }
+  async loadIndex() {
+    if(this.indexLoaded)return;
+    this.indexLoaded=true;
+    try {
+      const saved=JSON.parse(await fs.readFile(this.indexFile,'utf8'));
+      if(saved && typeof saved==='object') {
+        for(const [url,name] of Object.entries(saved)) {
+          if(typeof name==='string' && /^sf-audio-[a-f0-9-]{36}\.(m4a|mp3)$/.test(name)) {
+            this.paths.set(url,path.join(this.root,name));
+          }
+        }
+      }
+    } catch {}
+  }
+  saveIndex() {
+    const obj={};
+    for(const [url,file] of this.paths)obj[url]=path.basename(file);
+    fs.mkdir(this.root,{recursive:true}).then(()=>fs.writeFile(this.indexFile,JSON.stringify(obj))).catch(()=>{});
+  }
+  async getCached(url) {
+    await this.loadIndex();
+    const cached=this.paths.get(url);
+    if(!cached)return null;
+    try {
+      const handle=await fs.open(cached,'r');
+      const probe=Buffer.alloc(32);
+      try {
+        const {bytesRead}=await handle.read(probe,0,32,0);
+        const head=probe.subarray(0,bytesRead).toString('utf8').trimStart();
+        if(bytesRead<16 || head.startsWith('#EXTM3U') || /^<!doctype|^<html/i.test(head)) {
+          throw new Error('corrupt cache');
+        }
+      } finally { await handle.close(); }
+      const now=new Date();await fs.utimes(cached,now,now);return cached;
+    }
+    catch {
+      await fs.unlink(cached).catch(()=>{});
+      this.paths.delete(url);this.saveIndex();return null;
+    }
+  }
   get(track) {
     if(track?.matched_from && track.match_confirmed!==true)throw new ProviderError('Підтвердьте вибрану відповідність Spotify.','match_required');
     const ref=canonicalURL(track?.url||track?.source_url);
     if(this.pending.has(ref.url))return this.pending.get(ref.url);
-    const promise=this.serial.then(()=>this.load(track,ref));this.serial=promise.catch(()=>{});this.pending.set(ref.url,promise);
+    // Cancel any background prefetch or superseded foreground download immediately so the new track starts right away.
+    if(this.prefetchJobId && this.prefetchUrl!==ref.url) {
+      this.queue.cancel(this.prefetchJobId);
+      this.prefetchJobId=null;this.prefetchUrl=null;
+    }
+    if(this.activeJobId) {
+      this.queue.cancel(this.activeJobId);
+      this.activeJobId=null;
+    }
+    const promise=this.serial.then(()=>this.load(track,ref,false));this.serial=promise.catch(()=>{});this.pending.set(ref.url,promise);
     promise.finally(()=>this.pending.delete(ref.url)).catch(()=>{});return promise;
+  }
+  prefetch(track) {
+    if(!track || typeof track!=='object' || track.matched_from)return;
+    let ref;try { ref=canonicalURL(track.url||track.source_url); } catch { return; }
+    if(ref.source==='spotify' || this.pending.has(ref.url) || this.paths.has(ref.url))return;
+    if(this.activeJobId)return;
+    if(this.prefetchJobId && this.prefetchUrl===ref.url)return;
+    if(this.prefetchJobId) { this.queue.cancel(this.prefetchJobId);this.prefetchJobId=null;this.prefetchUrl=null; }
+    this.prefetchUrl=ref.url;
+    const promise=this.serial.then(()=>this.load(track,ref,true));
+    this.serial=promise.catch(()=>{});
+    this.pending.set(ref.url,promise);
+    promise.finally(()=>{
+      this.pending.delete(ref.url);
+      if(this.prefetchUrl===ref.url){this.prefetchJobId=null;this.prefetchUrl=null;}
+    }).catch(()=>{});
   }
   async prune(reserve=0) {
     await fs.mkdir(this.root,{recursive:true});const names=await fs.readdir(this.root,{withFileTypes:true});const files=[];
     for(const entry of names) {
       if(!entry.isFile()||!/^sf-audio-[a-f0-9-]{36}\.(m4a|mp3)(\.part)?$/.test(entry.name))continue;
-      const file=path.join(this.root,entry.name);const stat=await fs.stat(file);
+      const file=path.join(this.root,entry.name);const stat=await fs.stat(file).catch(()=>null);
+      if(!stat)continue;
       if(entry.name.endsWith('.part')){await fs.unlink(file).catch(()=>{});continue;}
       files.push({file,size:stat.size,time:stat.mtimeMs});
     }
     files.sort((a,b)=>a.time-b.time);let size=files.reduce((sum,file)=>sum+file.size,0);let count=files.length;
-    for(const file of files)if(count>=(reserve?8:9)||size+reserve>512*1024*1024) {
+    const maxCount=reserve?15:16;
+    for(const file of files)if(count>=maxCount||size+reserve>512*1024*1024) {
       try {await fs.unlink(file.file);size-=file.size;count--;for(const [url,cached] of this.paths)if(cached===file.file)this.paths.delete(url);}catch{}
     }
-    if(size+reserve>512*1024*1024||count>=(reserve?8:9))throw new ProviderError('Не вдалося підготувати аудіо. Спробуйте після завершення поточної пісні.');
+    if(size+reserve>512*1024*1024||count>=maxCount)throw new ProviderError('Не вдалося підготувати аудіо. Спробуйте після завершення поточної пісні.');
   }
-  async load(track,ref) {
-    const cached=this.paths.get(ref.url);
-    if(cached)try {await fs.access(cached);const now=new Date();await fs.utimes(cached,now,now);return cached;}catch{this.paths.delete(ref.url);}
+  async load(track,ref,isPrefetch=false) {
+    const cached=await this.getCached(ref.url);
+    if(cached)return cached;
     await this.prune(256*1024*1024);
     const result=this.queue.enqueue(track);const id=result.job.id;
+    if(isPrefetch)this.prefetchJobId=id; else this.activeJobId=id;
     const deadline=setTimeout(()=>this.queue.cancel(id),45000);
     try {
-      while(true) {
-        const job=this.queue.get(id);
-        if(job.status==='completed'){this.paths.set(ref.url,job.file_path);await this.prune();return job.file_path;}
-        if(job.status==='failed'||job.status==='cancelled')throw new ProviderError(job.error||'Підготовку аудіо скасовано.');
-        await new Promise(resolve=>setTimeout(resolve,50));
-      }
-    } finally {clearTimeout(deadline);}
+      await this.queue.waitFor(id);
+      const job=this.queue.get(id);
+      if(job?.status==='completed'){this.paths.set(ref.url,job.file_path);this.saveIndex();await this.prune();return job.file_path;}
+      throw new ProviderError(job?.error||'Підготовку аудіо скасовано.');
+    } finally {
+      clearTimeout(deadline);
+      if(this.activeJobId===id)this.activeJobId=null;
+      if(this.prefetchJobId===id)this.prefetchJobId=null;
+    }
   }
   async close() { await this.queue.close(); }
 }
@@ -1008,7 +1304,7 @@ export async function runWorker() {
   console.log=console.info=console.debug=(...args)=>console.error(...args);
   const flags=process.argv.slice(2);const argument=name=>{const index=flags.indexOf(name);return index<0?null:flags[index+1];};
   const dataDir=path.resolve(argument('--data-dir')||path.join(os.homedir(),'.soundflow','provider'));
-  const provider=new MediaProvider(argument('--download-dir')||path.join(os.homedir(),'Music','SoundFlow'),argument('--playback-dir')||path.join(path.dirname(dataDir),'provider-audio'));await fs.mkdir(dataDir,{recursive:true});
+  const provider=new MediaProvider(argument('--download-dir')||path.join(os.homedir(),'Music','SoundFlow'),argument('--playback-dir')||path.join(path.dirname(dataDir),'provider-audio'),dataDir);await fs.mkdir(dataDir,{recursive:true});
   // EOF must cancel transfers even while an awaited playback preparation is running.
   process.stdin.once('end',()=>{provider.close().catch(error=>console.error(cleanError(error)));});
   let pending=Buffer.alloc(0);let oversized=false;let requests=Promise.resolve();

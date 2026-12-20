@@ -12,10 +12,9 @@ use std::{
 
 const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_REPLY_BYTES: usize = 16 * 1024 * 1024;
-/// Tight V8 heap limits for the isolated Node media worker (extraction/search/downloads).
-const NODE_MAX_OLD_SPACE_ARG: &str = "--max-old-space-size=64";
-/// Reduces V8 young-generation semi-space footprint from 16-32 MiB down to ~4 MiB.
-const NODE_MAX_SEMI_SPACE_ARG: &str = "--max-semi-space-size=2";
+/// Bounded V8 heap limit for the isolated Node media worker: large enough for
+/// `youtubei.js` player script evaluation without OOM/GC thrashing, yet capped.
+const NODE_MAX_OLD_SPACE_ARG: &str = "--max-old-space-size=256";
 /// Biases V8 garbage collection toward minimal resident memory.
 const NODE_OPTIMIZE_FOR_SIZE_ARG: &str = "--optimize-for-size";
 
@@ -77,6 +76,8 @@ const METHODS: &[&str] = &[
     "resolve_direct_url",
     "get_stream",
     "get_playback_file",
+    "get_playback_source",
+    "prefetch_playback_file",
     "get_similar_tracks",
     "get_infinite_recommendations",
     "match_spotify_track",
@@ -190,7 +191,6 @@ impl ProviderBridge {
             let mut command = Command::new(node);
             command
                 .arg(NODE_MAX_OLD_SPACE_ARG)
-                .arg(NODE_MAX_SEMI_SPACE_ARG)
                 .arg(NODE_OPTIMIZE_FOR_SIZE_ARG)
                 .arg(script);
             return Ok(command);
@@ -213,7 +213,6 @@ impl ProviderBridge {
                 });
                 command
                     .arg(NODE_MAX_OLD_SPACE_ARG)
-                    .arg(NODE_MAX_SEMI_SPACE_ARG)
                     .arg(NODE_OPTIMIZE_FOR_SIZE_ARG)
                     .arg(script);
                 return Ok(command);

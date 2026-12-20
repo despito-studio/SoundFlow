@@ -3,18 +3,186 @@ use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink, Source};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
+    f32::consts::TAU,
     fs::{self, File},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender},
-        Arc,
+        Arc, Condvar, Mutex, OnceLock,
     },
     time::{Duration, Instant},
 };
 
-const MAX_AUDIO_BYTES: u64 = 256 * 1024 * 1024;
+/// Number of perceptual frequency bands exported to the Flutter visualizer.
+pub const SPECTRUM_BANDS: usize = 32;
+/// Radix-2 FFT window length (~11.6 ms at 44.1 kHz, stack-allocated 4 KiB).
+const FFT_SIZE: usize = 512;
+/// Only run FFT every Nth window (~21.5 Hz at 44.1 kHz) to match UI refresh and cut CPU by 4x.
+const FFT_WINDOW_STRIDE: u8 = 4;
+/// Skip FFT completely when UI hasn't polled `sf_spectrum` within this window (minimized/tray/off).
+const SPECTRUM_ACTIVE_TTL_MS: u64 = 1000;
+/// Update rolling RMS gain every N samples (cuts per-sample `sqrt()` calls by 64x with <1ms response).
+const RMS_DECIMATE_SAMPLES: u8 = 64;
+/// Minimum buffered bytes before progressive playback starts (~256 KiB ≈ 10-16s of audio).
+const PROGRESSIVE_START_BYTES: u64 = 256 * 1024;
+/// Chunk size for progressive YouTube range downloads after the initial fast-start slice.
+const PROGRESSIVE_CHUNK_BYTES: u64 = 1024 * 1024;
+const STREAM_PREFIX: &str = "sf-stream:";
+
+fn monotonic_ms() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+fn hann_window() -> &'static [f32; FFT_SIZE] {
+    static LUT: OnceLock<[f32; FFT_SIZE]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let denom = (FFT_SIZE - 1) as f32;
+        std::array::from_fn(|i| 0.5 * (1.0 - (TAU * i as f32 / denom).cos()))
+    })
+}
+
+fn band_ranges() -> &'static [(usize, usize, f32); SPECTRUM_BANDS] {
+    static LUT: OnceLock<[(usize, usize, f32); SPECTRUM_BANDS]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let max_bin = (FFT_SIZE / 2 - 1) as f32;
+        std::array::from_fn(|band_idx| {
+            let t0 = band_idx as f32 / SPECTRUM_BANDS as f32;
+            let t1 = (band_idx + 1) as f32 / SPECTRUM_BANDS as f32;
+            let lo = (max_bin.powf(t0)).floor().max(1.0) as usize;
+            let hi = (max_bin.powf(t1))
+                .ceil()
+                .max((lo + 1) as f32)
+                .min(max_bin) as usize;
+            let scale = (1.0 + t0 * 2.2) / (FFT_SIZE as f32 * 0.14);
+            (lo, hi, scale)
+        })
+    })
+}
+
+fn fft_stage_twiddles() -> &'static [(f32, f32); 9] {
+    static LUT: OnceLock<[(f32, f32); 9]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        std::array::from_fn(|stage| {
+            let len = 2usize << stage;
+            let angle = -TAU / len as f32;
+            angle.sin_cos()
+        })
+    })
+}
+
+/// Lock-free 32-band audio spectrum shared between the audio mixer thread and FFI.
+pub struct SpectrumState {
+    bands: [AtomicU32; SPECTRUM_BANDS],
+    last_read_ms: AtomicU64,
+}
+
+impl SpectrumState {
+    pub fn new() -> Self {
+        Self {
+            bands: std::array::from_fn(|_| AtomicU32::new(0.0f32.to_bits())),
+            last_read_ms: AtomicU64::new(0),
+        }
+    }
+
+    pub fn clear(&self) {
+        for slot in &self.bands {
+            slot.store(0.0f32.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        let last = self.last_read_ms.load(Ordering::Relaxed);
+        last != 0 && monotonic_ms().saturating_sub(last) <= SPECTRUM_ACTIVE_TTL_MS
+    }
+
+    pub fn snapshot(&self, out: &mut [f32]) -> usize {
+        self.last_read_ms.store(monotonic_ms().max(1), Ordering::Relaxed);
+        let count = out.len().min(SPECTRUM_BANDS);
+        for (dst, slot) in out.iter_mut().take(count).zip(self.bands.iter()) {
+            *dst = f32::from_bits(slot.load(Ordering::Relaxed));
+        }
+        count
+    }
+
+    fn push_window(&self, mono: &[f32; FFT_SIZE]) {
+        let hann = hann_window();
+        let mut re = [0.0f32; FFT_SIZE];
+        let mut im = [0.0f32; FFT_SIZE];
+        for i in 0..FFT_SIZE {
+            re[i] = mono[i] * hann[i];
+        }
+        fft_in_place(&mut re, &mut im);
+
+        let ranges = band_ranges();
+        for (band_idx, slot) in self.bands.iter().enumerate() {
+            let (lo, hi, scale) = ranges[band_idx];
+            let mut peak_sq = 0.0f32;
+            for bin in lo..hi {
+                let mag_sq = re[bin] * re[bin] + im[bin] * im[bin];
+                if mag_sq > peak_sq {
+                    peak_sq = mag_sq;
+                }
+            }
+            let normalized = (peak_sq.sqrt() * scale).ln_1p() / 2.2;
+            let target = normalized.clamp(0.0, 1.0);
+            let prev = f32::from_bits(slot.load(Ordering::Relaxed));
+            let alpha = if target >= prev { 0.68 } else { 0.24 };
+            let smoothed = (prev + (target - prev) * alpha).clamp(0.0, 1.0);
+            slot.store(smoothed.to_bits(), Ordering::Relaxed);
+        }
+    }
+}
+
+/// In-place radix-2 Cooley-Tukey FFT over `FFT_SIZE` samples using precomputed stage twiddles.
+fn fft_in_place(re: &mut [f32; FFT_SIZE], im: &mut [f32; FFT_SIZE]) {
+    let mut j = 0usize;
+    for i in 1..FFT_SIZE {
+        let mut bit = FFT_SIZE >> 1;
+        while (j & bit) != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+    let twiddles = fft_stage_twiddles();
+    let mut stage = 0usize;
+    let mut len = 2usize;
+    while len <= FFT_SIZE {
+        let half = len >> 1;
+        let (w_sin, w_cos) = twiddles[stage];
+        let mut start = 0usize;
+        while start < FFT_SIZE {
+            let mut wr = 1.0f32;
+            let mut wi = 0.0f32;
+            for k in 0..half {
+                let u_re = re[start + k];
+                let u_im = im[start + k];
+                let v_re = re[start + k + half] * wr - im[start + k + half] * wi;
+                let v_im = re[start + k + half] * wi + im[start + k + half] * wr;
+                re[start + k] = u_re + v_re;
+                im[start + k] = u_im + v_im;
+                re[start + k + half] = u_re - v_re;
+                im[start + k + half] = u_im - v_im;
+                let next_wr = wr * w_cos - wi * w_sin;
+                wi = wr * w_sin + wi * w_cos;
+                wr = next_wr;
+            }
+            start += len;
+        }
+        len <<= 1;
+        stage += 1;
+    }
+}
+
+const MAX_AUDIO_BYTES: u64 = 1024 * 1024 * 1024;
 // Keep only short clips (< ~11.8s stereo 44.1 kHz f32) decoded in RAM.
 // Ordinary songs stream directly from the disk-backed decoder instead of
 // retaining 16+ MiB of PCM in memory.
@@ -110,10 +278,160 @@ fn audio_cache_path(cache_dir: &Path, source: &str) -> PathBuf {
 /// A truncated or corrupt download is re-fetched once its cache file is dropped.
 /// Returns true when the file was removed, which makes another attempt useful.
 fn discard_undecodable(failure: &AudioFailure, source: &str, cache_dir: &Path) -> bool {
-    if failure.kind != FailureKind::Decode || !source.starts_with("https://") {
+    if failure.kind != FailureKind::Decode {
         return false;
     }
-    fs::remove_file(audio_cache_path(cache_dir, source)).is_ok()
+    if source.starts_with("https://") {
+        return fs::remove_file(audio_cache_path(cache_dir, source)).is_ok();
+    }
+    if let Some(payload) = source.strip_prefix(STREAM_PREFIX) {
+        if let Ok(spec) = serde_json::from_str::<Value>(payload) {
+            let key = spec["cache_key"]
+                .as_str()
+                .or_else(|| spec["url"].as_str())
+                .unwrap_or("");
+            if !key.is_empty() {
+                return fs::remove_file(audio_cache_path(cache_dir, key)).is_ok();
+            }
+        }
+        return false;
+    }
+    let path = Path::new(source);
+    let in_provider_cache = path
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|n| n.to_str())
+        .is_some_and(|dir| dir.eq_ignore_ascii_case("provider-audio"));
+    if in_provider_cache {
+        return fs::remove_file(path).is_ok();
+    }
+    false
+}
+
+/// Checks if the file header is clearly non-audio text (e.g. an M3U8 playlist or HTML error page).
+fn looks_like_text_playlist_or_html(header: &[u8]) -> bool {
+    let trimmed = header
+        .iter()
+        .skip_while(|b| b.is_ascii_whitespace())
+        .copied()
+        .take(16)
+        .collect::<Vec<_>>();
+    trimmed.starts_with(b"#EXTM3U")
+        || trimmed.starts_with(b"<!DOCTYPE")
+        || trimmed.starts_with(b"<!doctype")
+        || trimmed.starts_with(b"<html")
+        || trimmed.starts_with(b"<HTML")
+}
+
+/// Rebuilds a minimal spec-compliant RIFF/WAVE container (`fmt `, optional `fact`, `data`)
+/// when a WAV file has corrupt metadata chunks (e.g. `LIST` subchunk length exceeding parent).
+fn sanitize_wav_riff(file: &mut File) -> Option<Vec<u8>> {
+    const MAX_SANITIZE_WAV_BYTES: u64 = 256 * 1024 * 1024;
+    let len = file.metadata().ok()?.len();
+    if !(44..=MAX_SANITIZE_WAV_BYTES).contains(&len) {
+        return None;
+    }
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let mut raw = Vec::with_capacity(len as usize);
+    file.read_to_end(&mut raw).ok()?;
+    if raw.len() < 44 || &raw[0..4] != b"RIFF" || &raw[8..12] != b"WAVE" {
+        return None;
+    }
+
+    let mut fmt_chunk: Option<&[u8]> = None;
+    let mut fact_chunk: Option<&[u8]> = None;
+    let mut data_chunk: Option<&[u8]> = None;
+
+    // First pass: walk top-level chunks while skipping metadata chunks such as LIST/INFO.
+    let mut pos = 12usize;
+    while pos + 8 <= raw.len() {
+        let id = &raw[pos..pos + 4];
+        let size = u32::from_le_bytes(raw[pos + 4..pos + 8].try_into().ok()?) as usize;
+        let body_start = pos + 8;
+        let body_end = body_start.saturating_add(size).min(raw.len());
+        match id {
+            b"fmt " if size >= 16 && body_start + size <= raw.len() => {
+                fmt_chunk = Some(&raw[body_start..body_start + size]);
+            }
+            b"fact" if size >= 4 && body_start + size <= raw.len() => {
+                fact_chunk = Some(&raw[body_start..body_start + size]);
+            }
+            b"data" if body_end > body_start => {
+                data_chunk = Some(&raw[body_start..body_end]);
+                break;
+            }
+            _ => {}
+        }
+        let padded = size.saturating_add(size & 1);
+        let next = body_start.saturating_add(padded);
+        if next <= pos || next > raw.len() {
+            break;
+        }
+        pos = next;
+    }
+
+    // Fallback scan if a corrupt chunk size derailed the walker before reaching `fmt ` or `data`.
+    if fmt_chunk.is_none() {
+        if let Some(idx) = raw[12..].windows(4).position(|w| w == b"fmt ") {
+            let start = 12 + idx;
+            if start + 8 <= raw.len() {
+                let size = u32::from_le_bytes(raw[start + 4..start + 8].try_into().ok()?) as usize;
+                if size >= 16 && start + 8 + size <= raw.len() {
+                    fmt_chunk = Some(&raw[start + 8..start + 8 + size]);
+                }
+            }
+        }
+    }
+    if data_chunk.is_none() {
+        if let Some(idx) = raw[12..].windows(4).position(|w| w == b"data") {
+            let start = 12 + idx;
+            if start + 8 <= raw.len() {
+                let size = u32::from_le_bytes(raw[start + 4..start + 8].try_into().ok()?) as usize;
+                let body_start = start + 8;
+                let body_end = if size > 0 {
+                    body_start.saturating_add(size).min(raw.len())
+                } else {
+                    raw.len()
+                };
+                if body_end > body_start {
+                    data_chunk = Some(&raw[body_start..body_end]);
+                }
+            }
+        }
+    }
+
+    let (fmt_bytes, data_bytes) = (fmt_chunk?, data_chunk?);
+    let fmt_pad = fmt_bytes.len() & 1;
+    let fact_total = fact_chunk.map_or(0, |f| 8 + f.len() + (f.len() & 1));
+    let data_pad = data_bytes.len() & 1;
+    let riff_payload_len = 4 + (8 + fmt_bytes.len() + fmt_pad) + fact_total + (8 + data_bytes.len() + data_pad);
+    let riff_size = u32::try_from(riff_payload_len).ok()?;
+
+    let mut clean = Vec::with_capacity(8 + riff_payload_len);
+    clean.extend_from_slice(b"RIFF");
+    clean.extend_from_slice(&riff_size.to_le_bytes());
+    clean.extend_from_slice(b"WAVE");
+    clean.extend_from_slice(b"fmt ");
+    clean.extend_from_slice(&(fmt_bytes.len() as u32).to_le_bytes());
+    clean.extend_from_slice(fmt_bytes);
+    if fmt_pad == 1 {
+        clean.push(0);
+    }
+    if let Some(fact) = fact_chunk {
+        clean.extend_from_slice(b"fact");
+        clean.extend_from_slice(&(fact.len() as u32).to_le_bytes());
+        clean.extend_from_slice(fact);
+        if fact.len() & 1 == 1 {
+            clean.push(0);
+        }
+    }
+    clean.extend_from_slice(b"data");
+    clean.extend_from_slice(&(data_bytes.len() as u32).to_le_bytes());
+    clean.extend_from_slice(data_bytes);
+    if data_pad == 1 {
+        clean.push(0);
+    }
+    Some(clean)
 }
 
 struct PreparedAudio {
@@ -127,11 +445,51 @@ fn decode_ahead(
     generation: &AtomicU64,
     expected: u64,
 ) -> Result<PreparedAudio, AudioFailure> {
+    let mut head = [0u8; 32];
+    let head_len = file.read(&mut head).unwrap_or(0);
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| AudioFailure::storage(format!("Не вдалося відкрити аудіо: {e}")))?;
+    if head_len >= 7 && looks_like_text_playlist_or_html(&head[..head_len]) {
+        return Err(AudioFailure::decode(
+            "Аудіоджерело повернуло плейлист або сторінку замість аудіофайлу",
+        ));
+    }
     let backup = file
         .try_clone()
         .map_err(|e| AudioFailure::storage(format!("Не вдалося відкрити аудіо: {e}")))?;
-    let mut decoder = Decoder::try_from(backup)
-        .map_err(|e| AudioFailure::decode(format!("Не вдалося відкрити аудіо: {e}")))?;
+    match Decoder::try_from(backup) {
+        Ok(decoder) => decode_stream(decoder, file, generation, expected),
+        Err(first_err) => {
+            let is_riff_wav = head_len >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WAVE";
+            if is_riff_wav {
+                if let Some(clean) = sanitize_wav_riff(&mut file) {
+                    if let Ok(mut temp) = tempfile::tempfile() {
+                        if temp.write_all(&clean).is_ok() && temp.seek(SeekFrom::Start(0)).is_ok() {
+                            if let Ok(backup) = temp.try_clone() {
+                                if let Ok(decoder) = Decoder::try_from(backup) {
+                                    return decode_stream(decoder, temp, generation, expected);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Err(AudioFailure::decode(format!(
+                "Не вдалося відкрити аудіо: {first_err}"
+            )))
+        }
+    }
+}
+
+fn decode_stream<S>(
+    mut decoder: S,
+    mut reopen: File,
+    generation: &AtomicU64,
+    expected: u64,
+) -> Result<PreparedAudio, AudioFailure>
+where
+    S: Source<Item = f32> + Send + 'static,
+{
     let channels = decoder.channels();
     let rate = decoder.sample_rate();
     let duration = decoder.total_duration();
@@ -156,10 +514,11 @@ fn decode_ahead(
         if samples.len() == MAX_PCM_SAMPLES {
             drop(decoder);
             drop(samples);
-            file.seek(SeekFrom::Start(0))
+            reopen
+                .seek(SeekFrom::Start(0))
                 .map_err(|e| AudioFailure::storage(e.to_string()))?;
             let decoder =
-                Decoder::try_from(file).map_err(|e| AudioFailure::decode(e.to_string()))?;
+                Decoder::try_from(reopen).map_err(|e| AudioFailure::decode(e.to_string()))?;
             return Ok(PreparedAudio {
                 source: Box::new(decoder),
                 duration,
@@ -277,6 +636,7 @@ pub struct AudioPlayer {
     generation: Arc<AtomicU64>,
     speed: Arc<AtomicU32>,
     normalize: Arc<AtomicBool>,
+    spectrum: Arc<SpectrumState>,
 }
 impl AudioPlayer {
     pub fn new() -> (Self, Receiver<AudioEvent>) {
@@ -289,8 +649,10 @@ impl AudioPlayer {
         let generation = Arc::new(AtomicU64::new(0));
         let speed = Arc::new(AtomicU32::new(1.0f32.to_bits()));
         let normalize = Arc::new(AtomicBool::new(true));
+        let spectrum = Arc::new(SpectrumState::new());
         let speed_handle = speed.clone();
         let normalize_handle = normalize.clone();
+        let spectrum_handle = spectrum.clone();
         let loader_commands = commands.clone();
         let loader_generation = generation.clone();
         std::thread::Builder::new()
@@ -305,15 +667,12 @@ impl AudioPlayer {
                     }
                     let mut attempt = 1;
                     let audio = loop {
-                        let prepared = prepare_audio(
+                        let prepared = prepare_source(
                             &request.source,
                             &cache_dir,
                             &loader_generation,
                             request.generation,
-                        )
-                        .and_then(|file| {
-                            decode_ahead(file, &loader_generation, request.generation)
-                        });
+                        );
                         match prepared {
                             Ok(audio) => break Ok(audio),
                             Err(failure) => {
@@ -360,6 +719,7 @@ impl AudioPlayer {
                     actor_generation,
                     speed_handle.clone(),
                     normalize_handle.clone(),
+                    spectrum_handle,
                 );
             })
             .expect("Start native audio worker");
@@ -369,9 +729,13 @@ impl AudioPlayer {
                 generation,
                 speed,
                 normalize,
+                spectrum,
             },
             output,
         )
+    }
+    pub fn spectrum_snapshot(&self, out: &mut [f32]) -> usize {
+        self.spectrum.snapshot(out)
     }
     pub fn load(&self, track: Value, source: String, start: f64, limit: Option<f64>) {
         let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
@@ -436,22 +800,47 @@ impl AudioPlayer {
 }
 
 // PCM gain is measured in the loader; long streams retain a bounded rolling envelope.
+// Also taps mono frames into the lock-free 32-band FFT spectrum without extra allocations.
 struct NormalizedSource<S> {
     inner: S,
     enabled: Arc<AtomicBool>,
     fixed_gain: Option<f32>,
     rms: f32,
     gain: f32,
+    rms_counter: u8,
+    spectrum: Arc<SpectrumState>,
+    channels: usize,
+    inv_channels: f32,
+    channel_acc: f32,
+    channel_idx: usize,
+    fft_buf: [f32; FFT_SIZE],
+    fft_pos: usize,
+    fft_skip: u8,
 }
 
-impl<S> NormalizedSource<S> {
-    fn new(inner: S, enabled: Arc<AtomicBool>, fixed_gain: Option<f32>) -> Self {
+impl<S: Source<Item = f32>> NormalizedSource<S> {
+    fn new(
+        inner: S,
+        enabled: Arc<AtomicBool>,
+        fixed_gain: Option<f32>,
+        spectrum: Arc<SpectrumState>,
+    ) -> Self {
+        let channels = (inner.channels() as usize).max(1);
         Self {
             inner,
             enabled,
             fixed_gain,
             rms: 0.02,
             gain: 1.0,
+            rms_counter: 0,
+            spectrum,
+            channels,
+            inv_channels: 1.0 / channels as f32,
+            channel_acc: 0.0,
+            channel_idx: 0,
+            fft_buf: [0.0; FFT_SIZE],
+            fft_pos: 0,
+            fft_skip: 0,
         }
     }
 }
@@ -460,17 +849,46 @@ impl<S: Source<Item = f32>> Iterator for NormalizedSource<S> {
     type Item = f32;
     fn next(&mut self) -> Option<f32> {
         let sample = self.inner.next()?;
-        if !self.enabled.load(Ordering::Relaxed) {
-            return Some(sample);
+        let out = if !self.enabled.load(Ordering::Relaxed) {
+            sample
+        } else if let Some(gain) = self.fixed_gain {
+            sample * gain
+        } else {
+            self.rms = self.rms * 0.9992 + sample * sample * 0.0008;
+            self.rms_counter = self.rms_counter.wrapping_add(1);
+            if self.rms_counter >= RMS_DECIMATE_SAMPLES {
+                self.rms_counter = 0;
+                let rms = self.rms.sqrt().max(1e-5);
+                let target = (0.16 / rms).clamp(0.1, 1.0);
+                self.gain += (target - self.gain) * 0.05;
+            }
+            (sample * self.gain).clamp(-1.0, 1.0)
+        };
+        self.channel_acc += out;
+        self.channel_idx += 1;
+        if self.channel_idx >= self.channels {
+            let mono = self.channel_acc * self.inv_channels;
+            self.channel_acc = 0.0;
+            self.channel_idx = 0;
+            if self.fft_skip == 0 {
+                self.fft_buf[self.fft_pos] = mono;
+                self.fft_pos += 1;
+                if self.fft_pos >= FFT_SIZE {
+                    self.fft_pos = 0;
+                    if self.spectrum.is_active() {
+                        self.spectrum.push_window(&self.fft_buf);
+                    }
+                    self.fft_skip = FFT_WINDOW_STRIDE - 1;
+                }
+            } else {
+                self.fft_pos += 1;
+                if self.fft_pos >= FFT_SIZE {
+                    self.fft_pos = 0;
+                    self.fft_skip -= 1;
+                }
+            }
         }
-        if let Some(gain) = self.fixed_gain {
-            return Some(sample * gain);
-        }
-        self.rms = self.rms * 0.9992 + sample * sample * 0.0008;
-        let rms = self.rms.sqrt().max(1e-5);
-        let target = (0.16 / rms).clamp(0.1, 1.0);
-        self.gain += (target - self.gain) * 0.0008;
-        Some((sample * self.gain).clamp(-1.0, 1.0))
+        Some(out)
     }
 }
 
@@ -493,6 +911,375 @@ impl<S: Source<Item = f32>> Source for NormalizedSource<S> {
         self.gain = 1.0;
         Ok(())
     }
+}
+
+struct ProgressiveState {
+    written: u64,
+    total: Option<u64>,
+    finished: bool,
+    cancelled: bool,
+    error: Option<String>,
+}
+
+struct ProgressiveShared {
+    state: Mutex<ProgressiveState>,
+    cv: Condvar,
+    partial_path: PathBuf,
+    complete_path: PathBuf,
+    cache_dir: PathBuf,
+}
+
+struct ProgressiveReader {
+    file: Option<File>,
+    pos: u64,
+    shared: Arc<ProgressiveShared>,
+    generation: Arc<AtomicU64>,
+    expected: u64,
+}
+
+impl Drop for ProgressiveReader {
+    fn drop(&mut self) {
+        // Close our read handle first so Windows permits promoting `.partial` -> `.audio`.
+        self.file.take();
+        let finished = self
+            .shared
+            .state
+            .lock()
+            .map(|s| s.finished && s.error.is_none() && !s.cancelled)
+            .unwrap_or(false);
+        if finished && !self.shared.complete_path.is_file() {
+            if fs::rename(&self.shared.partial_path, &self.shared.complete_path).is_ok() {
+                prune_audio_cache(&self.shared.cache_dir, &self.shared.complete_path);
+            }
+        }
+    }
+}
+
+impl Read for ProgressiveReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let mut guard = self
+            .shared
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("progressive lock poisoned"))?;
+        loop {
+            if self.generation.load(Ordering::Acquire) != self.expected {
+                guard.cancelled = true;
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+            }
+            if self.pos < guard.written {
+                let available = (guard.written - self.pos) as usize;
+                let wanted = buf.len().min(available);
+                drop(guard);
+                let file = self
+                    .file
+                    .as_mut()
+                    .ok_or_else(|| io::Error::other("progressive reader closed"))?;
+                file.seek(SeekFrom::Start(self.pos))?;
+                let count = file.read(&mut buf[..wanted])?;
+                self.pos += count as u64;
+                return Ok(count);
+            }
+            if let Some(error) = &guard.error {
+                return Err(io::Error::other(error.clone()));
+            }
+            if guard.finished {
+                return Ok(0);
+            }
+            let (next_guard, _) = self
+                .shared
+                .cv
+                .wait_timeout(guard, Duration::from_millis(80))
+                .map_err(|_| io::Error::other("progressive wait poisoned"))?;
+            guard = next_guard;
+        }
+    }
+}
+
+impl Seek for ProgressiveReader {
+    fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
+        let mut guard = self
+            .shared
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("progressive lock poisoned"))?;
+        let target: i64 = match style {
+            SeekFrom::Start(offset) => offset as i64,
+            SeekFrom::Current(delta) => self.pos as i64 + delta,
+            SeekFrom::End(delta) => {
+                // Wait only if total length isn't known from Content-Length yet.
+                while guard.total.is_none() && !guard.finished && guard.error.is_none() {
+                    if self.generation.load(Ordering::Acquire) != self.expected {
+                        return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+                    }
+                    let (next_guard, _) = self
+                        .shared
+                        .cv
+                        .wait_timeout(guard, Duration::from_millis(80))
+                        .map_err(|_| io::Error::other("progressive wait poisoned"))?;
+                    guard = next_guard;
+                }
+                let length = guard.total.unwrap_or(guard.written);
+                length as i64 + delta
+            }
+        };
+        if target < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid seek to negative position",
+            ));
+        }
+        self.pos = target as u64;
+        Ok(self.pos)
+    }
+}
+
+fn prepare_source(
+    source: &str,
+    cache_dir: &Path,
+    generation: &Arc<AtomicU64>,
+    expected: u64,
+) -> Result<PreparedAudio, AudioFailure> {
+    if let Some(payload) = source.strip_prefix(STREAM_PREFIX) {
+        return prepare_progressive_stream(payload, cache_dir, generation, expected);
+    }
+    let file = prepare_audio(source, cache_dir, generation, expected)?;
+    decode_ahead(file, generation, expected)
+}
+
+fn prepare_progressive_stream(
+    payload: &str,
+    cache_dir: &Path,
+    generation: &Arc<AtomicU64>,
+    expected: u64,
+) -> Result<PreparedAudio, AudioFailure> {
+    let spec: Value = serde_json::from_str(payload)
+        .map_err(|_| AudioFailure::source("Недійсні параметри аудіопотоку"))?;
+    let url = spec["url"]
+        .as_str()
+        .filter(|u| u.starts_with("https://"))
+        .ok_or_else(|| AudioFailure::source("Недійсна адреса аудіопотоку"))?
+        .to_string();
+    let cache_key = spec["cache_key"].as_str().unwrap_or(&url);
+    let known_size = spec["size"].as_u64().filter(|&s| s > 0 && s <= MAX_AUDIO_BYTES);
+    let chunked = spec["chunked"].as_bool().unwrap_or(false);
+    let sc_headers = spec["sc_headers"].as_bool().unwrap_or(false);
+
+    fs::create_dir_all(cache_dir)
+        .map_err(|_| AudioFailure::storage("Не вдалося створити аудіокеш"))?;
+    let complete = audio_cache_path(cache_dir, cache_key);
+    if complete.is_file() {
+        let file =
+            File::open(&complete).map_err(|_| AudioFailure::storage("Аудіокеш недоступний"))?;
+        return decode_ahead(file, generation, expected);
+    }
+
+    let partial = cache_dir.join(format!(
+        "{}.{}.partial",
+        complete
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("audio"),
+        expected
+    ));
+    let writer = File::create(&partial)
+        .map_err(|_| AudioFailure::storage("Не вдалося зберегти аудіокеш"))?;
+    let reader_file = File::open(&partial)
+        .map_err(|_| AudioFailure::storage("Не вдалося відкрити аудіокеш"))?;
+
+    let shared = Arc::new(ProgressiveShared {
+        state: Mutex::new(ProgressiveState {
+            written: 0,
+            total: known_size,
+            finished: false,
+            cancelled: false,
+            error: None,
+        }),
+        cv: Condvar::new(),
+        partial_path: partial.clone(),
+        complete_path: complete,
+        cache_dir: cache_dir.to_path_buf(),
+    });
+
+    let dl_shared = shared.clone();
+    let dl_gen = generation.clone();
+    std::thread::Builder::new()
+        .name("soundflow-stream-dl".into())
+        .spawn(move || {
+            let mut file = writer;
+            let outcome: Result<(), String> = (|| {
+                let client = reqwest::blocking::Client::builder()
+                    .connect_timeout(Duration::from_secs(10))
+                    .timeout(Duration::from_secs(60))
+                    .redirect(reqwest::redirect::Policy::limited(5))
+                    .build()
+                    .map_err(|_| "Не вдалося підготувати аудіозапит".to_string())?;
+                let mut written = 0u64;
+                if chunked {
+                    let total = known_size.ok_or_else(|| "Невідомий розмір потоку".to_string())?;
+                    let mut offset = 0u64;
+                    let mut first = true;
+                    while offset < total {
+                        if dl_gen.load(Ordering::Acquire) != expected {
+                            return Err("cancelled".into());
+                        }
+                        let step = if first {
+                            PROGRESSIVE_START_BYTES
+                        } else {
+                            PROGRESSIVE_CHUNK_BYTES
+                        };
+                        first = false;
+                        let end = (offset + step - 1).min(total - 1);
+                        let mut req = client
+                            .get(&url)
+                            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36")
+                            .header("Range", format!("bytes={offset}-{end}"));
+                        if sc_headers {
+                            req = req
+                                .header("Origin", "https://soundcloud.com")
+                                .header("Referer", "https://soundcloud.com/");
+                        }
+                        let mut response = req
+                            .send()
+                            .map_err(|_| "Аудіоджерело не відповідає".to_string())?
+                            .error_for_status()
+                            .map_err(|e| format!("Аудіоджерело недоступне ({e})"))?;
+                        let mut buf = [0u8; 32 * 1024];
+                        loop {
+                            if dl_gen.load(Ordering::Acquire) != expected {
+                                return Err("cancelled".into());
+                            }
+                            let count = response
+                                .read(&mut buf)
+                                .map_err(|_| "З’єднання з аудіоджерелом перервано".to_string())?;
+                            if count == 0 {
+                                break;
+                            }
+                            file.write_all(&buf[..count])
+                                .map_err(|_| "Не вдалося записати аудіокеш".to_string())?;
+                            written += count as u64;
+                            if let Ok(mut st) = dl_shared.state.lock() {
+                                st.written = written;
+                                dl_shared.cv.notify_all();
+                            }
+                        }
+                        offset = end + 1;
+                    }
+                } else {
+                    let mut req = client.get(&url).header(
+                        "User-Agent",
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36",
+                    );
+                    if sc_headers {
+                        req = req
+                            .header("Origin", "https://soundcloud.com")
+                            .header("Referer", "https://soundcloud.com/");
+                    }
+                    let mut response = req
+                        .send()
+                        .map_err(|_| "Аудіоджерело не відповідає".to_string())?
+                        .error_for_status()
+                        .map_err(|e| format!("Аудіоджерело недоступне ({e})"))?;
+                    if let Some(len) = response.content_length().filter(|&s| s > 0 && s <= MAX_AUDIO_BYTES) {
+                        if let Ok(mut st) = dl_shared.state.lock() {
+                            st.total = Some(len);
+                            dl_shared.cv.notify_all();
+                        }
+                    }
+                    let mut buf = [0u8; 32 * 1024];
+                    loop {
+                        if dl_gen.load(Ordering::Acquire) != expected {
+                            return Err("cancelled".into());
+                        }
+                        let count = response
+                            .read(&mut buf)
+                            .map_err(|_| "З’єднання з аудіоджерелом перервано".to_string())?;
+                        if count == 0 {
+                            break;
+                        }
+                        if written + count as u64 > MAX_AUDIO_BYTES {
+                            return Err("Аудіофайл перевищує розмір кешу".into());
+                        }
+                        file.write_all(&buf[..count])
+                            .map_err(|_| "Не вдалося записати аудіокеш".to_string())?;
+                        written += count as u64;
+                        if let Ok(mut st) = dl_shared.state.lock() {
+                            st.written = written;
+                            dl_shared.cv.notify_all();
+                        }
+                    }
+                }
+                let _ = file.flush();
+                Ok(())
+            })();
+            drop(file);
+            let failed = outcome.is_err();
+            if let Ok(mut st) = dl_shared.state.lock() {
+                match outcome {
+                    Ok(()) => {
+                        st.total = Some(st.written);
+                        st.finished = true;
+                    }
+                    Err(ref msg) if msg == "cancelled" => {
+                        st.cancelled = true;
+                        st.finished = true;
+                    }
+                    Err(msg) => {
+                        st.error = Some(msg);
+                        st.finished = true;
+                    }
+                }
+                dl_shared.cv.notify_all();
+            }
+            if failed {
+                let _ = fs::remove_file(&dl_shared.partial_path);
+            }
+        })
+        .map_err(|_| AudioFailure::storage("Не вдалося запустити завантаження потоку"))?;
+
+    // Wait only until the first 256 KiB (~10-16s of audio + MP4 moov header) is buffered.
+    {
+        let mut guard = shared
+            .state
+            .lock()
+            .map_err(|_| AudioFailure::storage("Стан аудіопотоку недоступний"))?;
+        while guard.written < PROGRESSIVE_START_BYTES && !guard.finished && guard.error.is_none() {
+            if generation.load(Ordering::Acquire) != expected {
+                guard.cancelled = true;
+                return Err(AudioFailure::cancelled());
+            }
+            let (next_guard, _) = shared
+                .cv
+                .wait_timeout(guard, Duration::from_millis(50))
+                .map_err(|_| AudioFailure::storage("Стан аудіопотоку недоступний"))?;
+            guard = next_guard;
+        }
+        if let Some(error) = guard.error.clone() {
+            return Err(AudioFailure::network(error));
+        }
+        if guard.cancelled || generation.load(Ordering::Acquire) != expected {
+            return Err(AudioFailure::cancelled());
+        }
+    }
+
+    let reader = ProgressiveReader {
+        file: Some(reader_file),
+        pos: 0,
+        shared,
+        generation: generation.clone(),
+        expected,
+    };
+    let decoder = Decoder::try_from(io::BufReader::new(reader))
+        .map_err(|e| AudioFailure::decode(format!("Не вдалося відкрити аудіопотік: {e}")))?;
+    let duration = decoder.total_duration();
+    Ok(PreparedAudio {
+        source: Box::new(decoder),
+        duration,
+        gain: None,
+    })
 }
 
 fn prepare_audio(
@@ -697,6 +1484,7 @@ fn audio_loop(
     generation: Arc<AtomicU64>,
     speed_store: Arc<AtomicU32>,
     normalize_store: Arc<AtomicBool>,
+    spectrum: Arc<SpectrumState>,
 ) {
     let mut state = PlayerState::default();
     let mut stream: Option<OutputStream> = None;
@@ -714,9 +1502,9 @@ fn audio_loop(
     let mut last_emitted: Option<PlayerState> = None;
     loop {
         let poll_wait = if state.playing || state.loading || wanted_playing {
-            Duration::from_millis(200)
+            Duration::from_millis(350)
         } else {
-            Duration::from_millis(1000)
+            Duration::from_millis(2000)
         };
         let command = input.recv_timeout(poll_wait);
         let elapsed = clock.elapsed().as_secs_f64();
@@ -740,6 +1528,7 @@ fn audio_loop(
                 output.pause();
                 state.playing = false;
                 wanted_playing = false;
+                spectrum.clear();
                 emit_listening(&mut session, &events);
                 let _ = events.send(AudioEvent::Finished);
             }
@@ -754,6 +1543,7 @@ fn audio_loop(
             }) => {
                 emit_listening(&mut session, &events);
                 sink.take();
+                spectrum.clear();
                 current_generation = id;
                 start = position;
                 limit = preview
@@ -836,6 +1626,7 @@ fn audio_loop(
                                 prepared.source,
                                 normalize_store.clone(),
                                 prepared.gain,
+                                spectrum.clone(),
                             ));
                             state.duration = duration;
                             if duration > 0.0 {
@@ -888,6 +1679,7 @@ fn audio_loop(
             Ok(Command::Pause) => {
                 wanted_playing = false;
                 state.playing = false;
+                spectrum.clear();
                 if let Some(sink) = &sink {
                     sink.pause();
                 }
@@ -900,6 +1692,7 @@ fn audio_loop(
                         sink.play();
                     } else {
                         sink.pause();
+                        spectrum.clear();
                     }
                     state.playing = wanted_playing;
                 }
@@ -977,6 +1770,7 @@ fn audio_loop(
             Ok(Command::Stop) => {
                 emit_listening(&mut session, &events);
                 sink.take();
+                spectrum.clear();
                 session = None;
                 state.track = None;
                 state.playing = false;
@@ -1090,5 +1884,62 @@ mod tests {
     #[test]
     fn attempt_budget_covers_three_retries() {
         assert_eq!(MAX_LOAD_ATTEMPTS, 4);
+    }
+
+    #[test]
+    fn spectrum_fft_detects_sine_wave_and_clears() {
+        let spectrum = SpectrumState::new();
+        let mut sine = [0.0f32; FFT_SIZE];
+        for (i, sample) in sine.iter_mut().enumerate() {
+            *sample = (TAU * 440.0 * i as f32 / 44_100.0).sin() * 0.8;
+        }
+        spectrum.push_window(&sine);
+        let mut bands = [0.0f32; SPECTRUM_BANDS];
+        assert_eq!(spectrum.snapshot(&mut bands), SPECTRUM_BANDS);
+        let peak = bands.iter().copied().fold(0.0f32, f32::max);
+        assert!(peak > 0.25, "expected visible FFT peak for 440Hz sine, got {peak}");
+        spectrum.clear();
+        spectrum.snapshot(&mut bands);
+        assert!(bands.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn corrupt_riff_list_chunk_is_sanitized_and_decoded() {
+        let mut file = tempfile::tempfile().unwrap();
+        let data_bytes = 44100u32 * 2 * 2; // 1s stereo 16-bit PCM
+        // Construct a malformed LIST/INFO chunk whose inner subchunk size exceeds the LIST length.
+        let mut list_body = Vec::new();
+        list_body.extend_from_slice(b"INFO");
+        list_body.extend_from_slice(b"INAM");
+        list_body.extend_from_slice(&9999u32.to_le_bytes()); // exceeds parent LIST chunk!
+        list_body.extend_from_slice(b"test");
+        let list_chunk_len = list_body.len() as u32;
+        let riff_len = 4 + 24 + (8 + list_chunk_len) + (8 + data_bytes);
+        file.write_all(b"RIFF").unwrap();
+        file.write_all(&riff_len.to_le_bytes()).unwrap();
+        file.write_all(b"WAVEfmt ").unwrap();
+        file.write_all(&16u32.to_le_bytes()).unwrap();
+        file.write_all(&1u16.to_le_bytes()).unwrap();
+        file.write_all(&2u16.to_le_bytes()).unwrap();
+        file.write_all(&44100u32.to_le_bytes()).unwrap();
+        file.write_all(&176400u32.to_le_bytes()).unwrap();
+        file.write_all(&4u16.to_le_bytes()).unwrap();
+        file.write_all(&16u16.to_le_bytes()).unwrap();
+        file.write_all(b"LIST").unwrap();
+        file.write_all(&list_chunk_len.to_le_bytes()).unwrap();
+        file.write_all(&list_body).unwrap();
+        file.write_all(b"data").unwrap();
+        file.write_all(&data_bytes.to_le_bytes()).unwrap();
+        file.write_all(&vec![0u8; data_bytes as usize]).unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+
+        // Confirm raw Decoder rejects it with the exact RIFF LIST error, and decode_ahead recovers.
+        let probe = file.try_clone().unwrap();
+        assert!(Decoder::try_from(probe).is_err());
+        file.seek(SeekFrom::Start(0)).unwrap();
+        let audio = decode_ahead(file, &AtomicU64::new(1), 1).unwrap();
+        assert_eq!(audio.source.channels(), 2);
+        assert_eq!(audio.source.sample_rate(), 44100);
+        assert_eq!(audio.duration, Some(Duration::from_secs(1)));
     }
 }

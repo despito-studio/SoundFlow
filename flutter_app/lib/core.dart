@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
 import 'package:flutter/widgets.dart';
@@ -18,6 +19,8 @@ typedef _PollNative = Pointer<Utf8> Function();
 typedef _Poll = Pointer<Utf8> Function();
 typedef _FreeNative = Void Function(Pointer<Utf8>);
 typedef _Free = void Function(Pointer<Utf8>);
+typedef _SpectrumNative = IntPtr Function(Pointer<Float>, IntPtr);
+typedef _Spectrum = int Function(Pointer<Float>, int);
 
 Json object(dynamic value) =>
     value is Map ? Map<String, dynamic>.from(value) : {};
@@ -114,9 +117,19 @@ class Core extends ChangeNotifier {
   late final _Poll _poll;
   late final _Free _free;
   late final void Function() _close;
-  Timer? _timer, _volumeCommit, _updateExit;
+  _Spectrum? _spectrum;
+  Pointer<Float>? _spectrumBuf;
+  final Float32List _spectrumCache = Float32List(32);
+  int _spectrumCacheMs = 0;
+  bool _spectrumCacheLive = false;
+  Timer? _timer, _volumeCommit, _updateExit, _sleepTicker;
+  DateTime? sleepUntil;
+  bool sleepEndOfTrack = false;
+  String _sleepTrackKey = '';
+  double? _sleepRestoreVolume;
   bool _windowVisible = true;
-  int _pollIntervalMs = 250;
+  bool get windowVisible => _windowVisible;
+  int _pollIntervalMs = 500;
   String _lastIslandKey = '';
   Object? _cachedLibraryRef;
   List<Json>? _cachedRecent, _cachedLiked, _cachedPlaylists, _cachedAllTracks, _cachedHomeTracks;
@@ -301,6 +314,14 @@ class Core extends ChangeNotifier {
       _close = _library.lookupFunction<Void Function(), void Function()>(
         'sf_close',
       );
+      try {
+        _spectrum = _library.lookupFunction<_SpectrumNative, _Spectrum>(
+          'sf_spectrum',
+        );
+        _spectrumBuf = calloc<Float>(32);
+      } catch (_) {
+        _spectrum = null;
+      }
       final result = _request(_open, {
         'resources': resources,
         'offline': arguments.contains('--offline'),
@@ -330,6 +351,15 @@ class Core extends ChangeNotifier {
       }
       window.setMethodCallHandler((call) async {
         if (call.method == 'core-command') command(object(call.arguments));
+        if (call.method == 'dropped-files') {
+          final paths = (call.arguments as List? ?? const [])
+              .map((e) => e.toString())
+              .where((p) => p.isNotEmpty)
+              .toList();
+          if (paths.isNotEmpty) {
+            command({'type': 'drop-files', 'paths': paths});
+          }
+        }
         if (call.method == 'window-visibility') {
           final visible = call.arguments != false;
           if (_windowVisible != visible) {
@@ -342,6 +372,8 @@ class Core extends ChangeNotifier {
               _tick();
             }
             _updatePollCadence();
+            _checkSleepEndOfTrack();
+            notifyListeners();
           }
         }
         if (call.method == 'closing') {
@@ -362,9 +394,12 @@ class Core extends ChangeNotifier {
   }
 
   int _desiredPollMs() {
-    final active = playing || playback.value['loading'] == true || pending > 0;
-    if (_windowVisible) return active ? 250 : 600;
-    return active ? 1000 : 2000;
+    final busy = playback.value['loading'] == true || pending > 0;
+    if (_windowVisible) {
+      if (busy) return 250;
+      return playing ? 500 : 1500;
+    }
+    return (playing || busy) ? 2000 : 5000;
   }
 
   void _schedulePoll(int intervalMs) {
@@ -508,6 +543,7 @@ class Core extends ChangeNotifier {
       });
     }
     _updatePollCadence();
+    _checkSleepEndOfTrack();
     if ((!_homeRequested ||
             (route == 'home' &&
                 feed['loaded'] != true &&
@@ -696,11 +732,132 @@ class Core extends ChangeNotifier {
     notifyListeners();
   }
 
+  bool get sleepActive => sleepUntil != null || sleepEndOfTrack;
+
+  String get sleepLabel {
+    if (sleepEndOfTrack) return 'End';
+    final target = sleepUntil;
+    if (target == null) return '';
+    final secs = target.difference(DateTime.now()).inSeconds.clamp(0, 86400);
+    return clock(secs);
+  }
+
+  bool readSpectrum(Float32List out) {
+    final fn = _spectrum;
+    final buf = _spectrumBuf;
+    if (!ready || !playing || !_windowVisible || fn == null || buf == null || out.isEmpty) {
+      return false;
+    }
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final count = out.length.clamp(1, 32);
+    if (nowMs - _spectrumCacheMs < 35) {
+      if (!_spectrumCacheLive) return false;
+      for (var i = 0; i < count; i++) {
+        out[i] = _spectrumCache[i];
+      }
+      return true;
+    }
+    _spectrumCacheMs = nowMs;
+    final n = fn(buf, count);
+    if (n <= 0) {
+      _spectrumCacheLive = false;
+      return false;
+    }
+    final native = buf.asTypedList(n);
+    var energy = 0.0;
+    for (var i = 0; i < n; i++) {
+      final v = native[i];
+      _spectrumCache[i] = v;
+      out[i] = v;
+      energy += v;
+    }
+    _spectrumCacheLive = energy > 0.002;
+    return _spectrumCacheLive;
+  }
+
+  void setSleepMinutes(int minutes) {
+    cancelSleepTimer();
+    if (minutes <= 0) return;
+    sleepUntil = DateTime.now().add(Duration(minutes: minutes));
+    _sleepTicker = Timer.periodic(const Duration(seconds: 1), (_) {
+      final target = sleepUntil;
+      if (target == null) {
+        cancelSleepTimer();
+        return;
+      }
+      final remaining = target.difference(DateTime.now()).inSeconds;
+      if (remaining <= 0) {
+        final restore = _sleepRestoreVolume;
+        cancelSleepTimer();
+        if (playing) player('pause');
+        if (restore != null) {
+          Future<void>.delayed(
+            const Duration(milliseconds: 250),
+            () => setVolume(restore),
+          );
+        }
+        return;
+      }
+      if (remaining <= 5 && playing) {
+        _sleepRestoreVolume ??=
+            (playback.value['volume'] as num?)?.toDouble() ?? 0.8;
+        final faded = (_sleepRestoreVolume! * (remaining / 5.0)).clamp(
+          0.0,
+          1.0,
+        );
+        _request(_send, {'type': 'volume', 'value': faded});
+      }
+      notifyListeners();
+    });
+    notifyListeners();
+  }
+
+  void setSleepEndOfTrack() {
+    cancelSleepTimer();
+    sleepEndOfTrack = true;
+    _sleepTrackKey = trackKey(current);
+    notifyListeners();
+  }
+
+  void cancelSleepTimer() {
+    _sleepTicker?.cancel();
+    _sleepTicker = null;
+    sleepUntil = null;
+    sleepEndOfTrack = false;
+    _sleepTrackKey = '';
+    final restore = _sleepRestoreVolume;
+    _sleepRestoreVolume = null;
+    if (restore != null && ready) {
+      setVolume(restore);
+    }
+    notifyListeners();
+  }
+
+  void _checkSleepEndOfTrack() {
+    if (!sleepEndOfTrack) return;
+    final currentKey = trackKey(current);
+    if (_sleepTrackKey.isEmpty) {
+      _sleepTrackKey = currentKey;
+      return;
+    }
+    if (currentKey != _sleepTrackKey) {
+      sleepEndOfTrack = false;
+      _sleepTrackKey = '';
+      if (playing) player('pause');
+      notifyListeners();
+    }
+  }
+
   @override
   void dispose() {
     _timer?.cancel();
     _volumeCommit?.cancel();
     _updateExit?.cancel();
+    _sleepTicker?.cancel();
+    if (_spectrumBuf != null) {
+      calloc.free(_spectrumBuf!);
+      _spectrumBuf = null;
+    }
     if (ready) {
       if (_volumeIntent != null) {
         command({"type": "volume-commit", "value": _volumeIntent});

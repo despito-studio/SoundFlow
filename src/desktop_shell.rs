@@ -163,7 +163,22 @@ impl DesktopShell {
             "ocean" => 3,
             _ => 0,
         };
-        self.icon_selection.store(selection, Ordering::Release);
+        let prev = self.icon_selection.swap(selection, Ordering::AcqRel);
+        #[cfg(windows)]
+        if prev != selection {
+            unsafe {
+                use windows_sys::Win32::{
+                    Foundation::HWND,
+                    UI::WindowsAndMessaging::{PostMessageW, WM_NULL},
+                };
+                let window = self.window.load(Ordering::Acquire) as HWND;
+                if !window.is_null() {
+                    PostMessageW(window, WM_NULL, 0, 0);
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = prev;
     }
 
     pub fn tray_available(&self) -> bool {
@@ -291,7 +306,6 @@ mod windows {
             atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
             Arc, Mutex, OnceLock,
         },
-        time::Duration,
     };
     use windows_sys::Win32::{
         Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
@@ -863,7 +877,10 @@ mod windows {
                     TranslateMessage(&message);
                     DispatchMessageW(&message);
                 }
-                std::thread::sleep(Duration::from_millis(20));
+                if !stop.load(Ordering::Acquire) {
+                    // Block at 0% CPU until a Win32 message/hotkey/tray event arrives.
+                    MsgWaitForMultipleObjects(0, null(), 0, 500, QS_ALLINPUT);
+                }
             }
             handle.store(0, Ordering::Release);
             for (index, (id, _, _)) in hotkeys.iter().enumerate() {

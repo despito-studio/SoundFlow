@@ -42,7 +42,14 @@ class _SettingsPageState extends State<SettingsPage> {
                     color: section == tab.$1
                         ? context.paints.surface
                         : Colors.transparent,
-                    borderRadius: BorderRadius.circular(9),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(9),
+                      side: BorderSide(
+                        color: section == tab.$1
+                            ? context.paints.hairline
+                            : Colors.transparent,
+                      ),
+                    ),
                     child: AnicryTap(
                       radius: 9,
                       onTap: () {
@@ -133,6 +140,14 @@ class _SettingsPageState extends State<SettingsPage> {
           'Мова інтерфейсу'.tr(context),
           DropdownButton<String>(
             value: core.language,
+            dropdownColor: context.paints.elevated,
+            iconEnabledColor: context.paints.ink,
+            style: TextStyle(
+              fontFamily: SoundFlowType.body,
+              fontSize: 14,
+              color: context.paints.ink,
+            ),
+            underline: Container(height: 1, color: context.paints.hairline),
             items: const [
               DropdownMenuItem(value: 'uk', child: Text('Українська')),
               DropdownMenuItem(value: 'en', child: Text('English')),
@@ -508,8 +523,11 @@ class _SettingsPageState extends State<SettingsPage> {
     width: double.infinity,
     padding: const EdgeInsets.symmetric(horizontal: 20),
     decoration: BoxDecoration(
-      color: context.paints.surface.withValues(alpha: .65),
+      color: context.paints.isLight
+          ? context.paints.surface
+          : context.paints.surface.withValues(alpha: .65),
       borderRadius: BorderRadius.circular(16),
+      border: Border.all(color: context.paints.hairline),
     ),
     child: Column(
       children: [
@@ -517,7 +535,7 @@ class _SettingsPageState extends State<SettingsPage> {
           if (i > 0)
             Divider(
               height: 1,
-              color: context.paints.ink.withValues(alpha: .06),
+              color: context.paints.hairline,
             ),
           children[i],
         ],

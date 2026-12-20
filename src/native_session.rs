@@ -5,7 +5,7 @@ use crate::{
 };
 use serde_json::{json, Value};
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -186,6 +186,10 @@ struct Shared {
     desired_playing: AtomicBool,
     pending_settings: Mutex<serde_json::Map<String, Value>>,
     autoplay_pending: AtomicBool,
+    autoplay_round: AtomicU64,
+    shuffle_played: Mutex<HashSet<String>>,
+    session_played_keys: Mutex<VecDeque<String>>,
+    session_played_titles: Mutex<VecDeque<String>>,
     oauth_pending: AtomicBool,
     checkpoint_gate: Mutex<()>,
     restored_user: Mutex<Option<String>>,
@@ -236,6 +240,10 @@ impl NativeSession {
                 desired_playing: AtomicBool::new(false),
                 pending_settings: Mutex::new(serde_json::Map::new()),
                 autoplay_pending: AtomicBool::new(false),
+                autoplay_round: AtomicU64::new(0),
+                shuffle_played: Mutex::new(HashSet::new()),
+                session_played_keys: Mutex::new(VecDeque::new()),
+                session_played_titles: Mutex::new(VecDeque::new()),
                 oauth_pending: AtomicBool::new(false),
                 checkpoint_gate: Mutex::new(()),
                 restored_user: Mutex::new(None),
@@ -275,7 +283,7 @@ impl NativeSession {
             .name("soundflow-listening".into())
             .spawn(move || {
                 while !worker.shared.stopped.load(Ordering::Acquire) {
-                    match report_rx.recv_timeout(Duration::from_millis(250)) {
+                    match report_rx.recv_timeout(Duration::from_secs(2)) {
                         Ok(report) => {
                             if worker.desktop.record_audio(&report).is_ok() && report.history_due {
                                 worker.refresh_snapshot();
@@ -291,11 +299,11 @@ impl NativeSession {
         std::thread::Builder::new()
             .name("soundflow-downloads".into())
             .spawn(move || {
-                /// Shut down the isolated Node media worker after 30s of inactivity
+                /// Shut down the isolated Node media worker after 2 minutes of inactivity
                 /// when no downloads or provider requests are in flight.
-                const PROVIDER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+                const PROVIDER_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
                 while !worker.shared.stopped.load(Ordering::Acquire) {
-                    std::thread::sleep(Duration::from_secs(2));
+                    std::thread::sleep(Duration::from_secs(15));
                     let (poll, has_active_downloads, has_pending) = {
                         let state = worker.state();
                         let active = state.downloads.iter().any(|job| {
@@ -330,7 +338,7 @@ impl NativeSession {
             .name("soundflow-checkpoint".into())
             .spawn(move || {
                 while !worker.shared.stopped.load(Ordering::Acquire) {
-                    std::thread::sleep(Duration::from_secs(5));
+                    std::thread::sleep(Duration::from_secs(15));
                     if !worker.shared.stopped.load(Ordering::Acquire)
                         && !worker.shared.account_pending.load(Ordering::Acquire) {
                         worker.save_checkpoint();
@@ -575,16 +583,16 @@ impl NativeSession {
         if queue.is_empty() {
             queue.push(track.clone());
         }
-        let index = queue
-            .iter()
-            .position(|item| track_key(item) == track_key(&track));
-        let index = match index {
-            Some(index) => index,
-            None => {
-                queue.push(track.clone());
-                queue.len() - 1
+        let (queue, index) = dedupe_queue(queue, &track);
+        {
+            let mut played = lock(&self.shared.shuffle_played);
+            played.clear();
+            played.insert(track_key(&track));
+            let title = normalized_track_title(&track);
+            if !title.is_empty() {
+                played.insert(title);
             }
-        };
+        }
         {
             let mut state = self.state();
             state.queue = queue;
@@ -1139,6 +1147,7 @@ impl NativeSession {
         self.shared.resolving.store(true, Ordering::Release);
         self.shared.desired_playing.store(true, Ordering::Release);
         *lock(&self.shared.expected_track) = Some(track_key(&track));
+        self.record_played_track(&track);
         self.audio.stop();
         let user = {
             let mut state = self.state();
@@ -1170,61 +1179,177 @@ impl NativeSession {
         }
     }
 
-    fn advance(&self, direction: isize, finished: bool) {
-        let radio = {
-            let state = self.state();
-            let at_end = !state.queue.is_empty() && state.queue_index + 1 >= state.queue.len();
-            if direction > 0
-                && at_end
-                && !state.settings["shuffle"].as_bool().unwrap_or(false)
-                && state.settings["repeat"].as_str().unwrap_or("off") == "off"
-                && state.settings["infinite_autoplay"]
-                    .as_bool()
-                    .unwrap_or(true)
-            {
-                Some(json!({
-                    "current_track": state.queue.get(state.queue_index),
-                    "playlist_name": state.library["playlists"][&state.selected_playlist]["name"].as_str().unwrap_or(""),
-                    "tracks": state.queue.iter().rev().take(30).cloned().collect::<Vec<_>>(),
-                    "history": array(&state.library["history"]).into_iter().take(20).collect::<Vec<_>>(),
-                    "exclude_ids": state.queue.iter().filter_map(|track| track["id"].as_str()).collect::<Vec<_>>(),
-                    "seed": state.queue.len()
-                }))
-            } else {
-                None
+    fn record_played_track(&self, track: &Value) {
+        const MAX_SESSION_MEMORY: usize = 160;
+        let key = track_key(track);
+        let id = track["id"].as_str().unwrap_or("").to_string();
+        let title = normalized_track_title(track);
+        {
+            let mut bag = lock(&self.shared.shuffle_played);
+            if !key.is_empty() {
+                bag.insert(key.clone());
             }
-        };
-        if let Some(context) = radio {
-            if !self.shared.autoplay_pending.swap(true, Ordering::AcqRel) {
-                let generation = self.shared.playback_generation.load(Ordering::Acquire);
-                if !self.enqueue(
-                    "_autoplay",
-                    vec![context, json!(15)],
-                    Relevance::Playback(generation),
-                ) {
-                    self.shared.autoplay_pending.store(false, Ordering::Release);
+            if !title.is_empty() {
+                bag.insert(title.clone());
+            }
+        }
+        if !id.is_empty() {
+            let mut keys = lock(&self.shared.session_played_keys);
+            if !keys.iter().any(|k| k == &id) {
+                keys.push_back(id);
+                while keys.len() > MAX_SESSION_MEMORY {
+                    keys.pop_front();
                 }
             }
-            return;
         }
+        if !title.is_empty() {
+            let mut titles = lock(&self.shared.session_played_titles);
+            if !titles.iter().any(|t| t == &title) {
+                titles.push_back(title);
+                while titles.len() > MAX_SESSION_MEMORY {
+                    titles.pop_front();
+                }
+            }
+        }
+    }
+
+    fn build_autoplay_context(&self, state: &SessionSnapshot) -> Value {
+        let history = array(&state.library["history"]);
+        let mut exclude_ids: Vec<String> = state
+            .queue
+            .iter()
+            .filter_map(|t| t["id"].as_str().map(str::to_owned))
+            .collect();
+        for track in history.iter().take(80) {
+            if let Some(id) = track["id"].as_str() {
+                exclude_ids.push(id.to_owned());
+            }
+        }
+        exclude_ids.extend(lock(&self.shared.session_played_keys).iter().cloned());
+        exclude_ids.sort();
+        exclude_ids.dedup();
+
+        let mut exclude_titles: Vec<String> = state
+            .queue
+            .iter()
+            .map(normalized_track_title)
+            .filter(|t| !t.is_empty())
+            .collect();
+        for track in history.iter().take(80) {
+            let title = normalized_track_title(track);
+            if !title.is_empty() {
+                exclude_titles.push(title);
+            }
+        }
+        exclude_titles.extend(lock(&self.shared.session_played_titles).iter().cloned());
+        exclude_titles.sort();
+        exclude_titles.dedup();
+
+        let round = self.shared.autoplay_round.fetch_add(1, Ordering::AcqRel) + 1;
+        json!({
+            "current_track": state.queue.get(state.queue_index),
+            "playlist_name": state.library["playlists"][&state.selected_playlist]["name"].as_str().unwrap_or(""),
+            "tracks": state.queue.iter().rev().take(30).cloned().collect::<Vec<_>>(),
+            "history": history.into_iter().take(30).collect::<Vec<_>>(),
+            "exclude_ids": exclude_ids,
+            "exclude_titles": exclude_titles,
+            "seed": round
+        })
+    }
+
+    fn trigger_autoplay(&self, context: Value) {
+        if !self.shared.autoplay_pending.swap(true, Ordering::AcqRel) {
+            let generation = self.shared.playback_generation.load(Ordering::Acquire);
+            if !self.enqueue(
+                "_autoplay",
+                vec![context, json!(15)],
+                Relevance::Playback(generation),
+            ) {
+                self.shared.autoplay_pending.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    fn advance(&self, direction: isize, finished: bool) {
+        let mut radio: Option<Value> = None;
         let next = {
             let mut state = self.state();
             let shuffle = state.settings["shuffle"].as_bool().unwrap_or(false);
             let repeat = state.settings["repeat"].as_str().unwrap_or("off");
-            let Some(index) = next_index(
-                state.queue.len(),
-                state.queue_index,
-                direction,
-                finished,
-                shuffle,
-                repeat,
-            ) else {
+            let autoplay_enabled = state.settings["infinite_autoplay"]
+                .as_bool()
+                .unwrap_or(true);
+            if state.queue.is_empty() {
                 return;
-            };
-            state.queue_index = index;
-            state.revision += 1;
-            state.queue.get(index).cloned()
+            }
+            if finished && repeat == "one" {
+                state.queue.get(state.queue_index).cloned()
+            } else if shuffle && direction > 0 && state.queue.len() > 1 {
+                let unplayed = {
+                    let bag = lock(&self.shared.shuffle_played);
+                    unplayed_indices(&state.queue, state.queue_index, &bag)
+                };
+                if !unplayed.is_empty() {
+                    let pick = random_usize() % unplayed.len();
+                    let index = unplayed[pick];
+                    state.queue_index = index;
+                    state.revision += 1;
+                    state.queue.get(index).cloned()
+                } else if repeat == "off" && autoplay_enabled {
+                    radio = Some(self.build_autoplay_context(&state));
+                    None
+                } else {
+                    // Start a fresh shuffle cycle while preventing immediate back-to-back repeat.
+                    let current = state.queue.get(state.queue_index).cloned();
+                    {
+                        let mut bag = lock(&self.shared.shuffle_played);
+                        bag.clear();
+                        if let Some(cur) = current.as_ref() {
+                            bag.insert(track_key(cur));
+                            let title = normalized_track_title(cur);
+                            if !title.is_empty() {
+                                bag.insert(title);
+                            }
+                        }
+                    }
+                    let bag = lock(&self.shared.shuffle_played);
+                    let candidates = unplayed_indices(&state.queue, state.queue_index, &bag);
+                    drop(bag);
+                    if candidates.is_empty() {
+                        None
+                    } else {
+                        let index = candidates[random_usize() % candidates.len()];
+                        state.queue_index = index;
+                        state.revision += 1;
+                        state.queue.get(index).cloned()
+                    }
+                }
+            } else {
+                let at_end = state.queue_index + 1 >= state.queue.len();
+                if direction > 0 && at_end && repeat == "off" && autoplay_enabled {
+                    radio = Some(self.build_autoplay_context(&state));
+                    None
+                } else {
+                    let Some(index) = next_index(
+                        state.queue.len(),
+                        state.queue_index,
+                        direction,
+                        finished,
+                        false,
+                        repeat,
+                    ) else {
+                        return;
+                    };
+                    state.queue_index = index;
+                    state.revision += 1;
+                    state.queue.get(index).cloned()
+                }
+            }
         };
+        if let Some(context) = radio {
+            self.trigger_autoplay(context);
+            return;
+        }
         if let Some(track) = next {
             self.request_track(track);
         }
@@ -1365,7 +1490,7 @@ impl NativeSession {
 
     fn rpc_loop(&self, receiver: Receiver<RpcJob>) {
         while !self.shared.stopped.load(Ordering::Acquire) {
-            let job = match receiver.recv_timeout(Duration::from_millis(250)) {
+            let job = match receiver.recv_timeout(Duration::from_secs(2)) {
                 Ok(job) => job,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1463,6 +1588,9 @@ impl NativeSession {
                 state.selected_playlist.clear();
                 state.stats = Value::Null;
                 state.library_backups = Value::Null;
+                lock(&self.shared.shuffle_played).clear();
+                lock(&self.shared.session_played_keys).clear();
+                lock(&self.shared.session_played_titles).clear();
             }
             state.revision += 1;
             changed
@@ -1639,10 +1767,50 @@ impl NativeSession {
             Ok(value) => {
                 let next = {
                     let mut state = self.state();
-                    let mut seen = state.queue.iter().map(track_key).collect::<HashSet<_>>();
+                    let mut seen_keys = state.queue.iter().map(track_key).collect::<HashSet<_>>();
+                    let mut seen_ids = state
+                        .queue
+                        .iter()
+                        .filter_map(|t| t["id"].as_str().map(str::to_owned))
+                        .collect::<HashSet<_>>();
+                    let mut seen_titles = state
+                        .queue
+                        .iter()
+                        .map(normalized_track_title)
+                        .filter(|t| !t.is_empty())
+                        .collect::<HashSet<_>>();
+                    for track in array(&state.library["history"]).iter().take(60) {
+                        if let Some(id) = track["id"].as_str() {
+                            seen_ids.insert(id.to_owned());
+                        }
+                        let title = normalized_track_title(track);
+                        if !title.is_empty() {
+                            seen_titles.insert(title);
+                        }
+                    }
+                    seen_ids.extend(lock(&self.shared.session_played_keys).iter().cloned());
+                    seen_titles.extend(lock(&self.shared.session_played_titles).iter().cloned());
+
                     let fresh = array(&value)
                         .into_iter()
-                        .filter(|track| seen.insert(track_key(track)))
+                        .filter(|track| {
+                            let key = track_key(track);
+                            let id = track["id"].as_str().unwrap_or("");
+                            let title = normalized_track_title(track);
+                            if !seen_keys.insert(key) {
+                                return false;
+                            }
+                            if !id.is_empty() && !seen_ids.insert(id.to_owned()) {
+                                return false;
+                            }
+                            if !title.is_empty() && matches_known_title(&title, &seen_titles) {
+                                return false;
+                            }
+                            if !title.is_empty() {
+                                seen_titles.insert(title);
+                            }
+                            true
+                        })
                         .collect::<Vec<_>>();
                     let index = state.queue.len();
                     state.queue.extend(fresh);
@@ -1665,7 +1833,7 @@ impl NativeSession {
 
     fn playback_loop(&self, receiver: Receiver<PlayRequest>) {
         while !self.shared.stopped.load(Ordering::Acquire) {
-            let mut request = match receiver.recv_timeout(Duration::from_millis(250)) {
+            let mut request = match receiver.recv_timeout(Duration::from_secs(2)) {
                 Ok(request) => request,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1725,11 +1893,17 @@ impl NativeSession {
                 Ok(source) => {
                     if let Some(source) = source.as_str() {
                         self.audio.set_identity(request.user);
-                        let position = self.state().player.position;
+                        let (position, next_track) = {
+                            let state = self.state();
+                            let next = state.queue.get(state.queue_index + 1).cloned();
+                            (state.player.position, next)
+                        };
                         self.audio
                             .load(request.track, source.into(), position, None);
                         if !self.shared.desired_playing.load(Ordering::Acquire) {
                             self.audio.pause();
+                        } else if let Some(next_track) = next_track {
+                            self.desktop.prefetch_track(next_track);
                         }
                     } else {
                         let mut state = self.state();
@@ -1808,7 +1982,7 @@ impl NativeSession {
 
     fn audio_loop(&self, receiver: Receiver<AudioEvent>) {
         while !self.shared.stopped.load(Ordering::Acquire) {
-            let event = match receiver.recv_timeout(Duration::from_millis(250)) {
+            let event = match receiver.recv_timeout(Duration::from_secs(2)) {
                 Ok(event) => event,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1916,6 +2090,125 @@ fn track_key(track: &Value) -> String {
         track["source"].as_str().unwrap_or(""),
         track["id"].as_str().unwrap_or("")
     )
+}
+
+fn normalized_track_title(track: &Value) -> String {
+    let raw = track["title"].as_str().unwrap_or("");
+    let mut stripped = String::with_capacity(raw.len());
+    let mut paren_depth = 0u32;
+    let mut bracket_depth = 0u32;
+    for ch in raw.chars() {
+        match ch {
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            _ if paren_depth == 0 && bracket_depth == 0 => stripped.push(ch),
+            _ => {}
+        }
+    }
+    let lowered = stripped.to_lowercase();
+    let cleaned: String = lowered
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect();
+    let stop_words = [
+        "official", "video", "audio", "music", "lyric", "lyrics", "remix", "slowed", "reverb",
+        "speed", "up", "cover", "клип", "премьера", "трек", "ремикс", "кавер", "feat", "ft",
+    ];
+    let tokens: Vec<&str> = cleaned
+        .split_whitespace()
+        .filter(|w| !stop_words.contains(w))
+        .collect();
+    tokens.join(" ")
+}
+
+fn matches_known_title(title: &str, known: &HashSet<String>) -> bool {
+    if title.is_empty() {
+        return false;
+    }
+    if known.contains(title) {
+        return true;
+    }
+    if title.chars().count() >= 6 {
+        for existing in known {
+            if existing.chars().count() >= 6
+                && (title.contains(existing.as_str()) || existing.contains(title))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn dedupe_queue(queue: Vec<Value>, focus: &Value) -> (Vec<Value>, usize) {
+    let focus_key = track_key(focus);
+    let focus_title = normalized_track_title(focus);
+    let mut seen_keys = HashSet::new();
+    let mut seen_titles = HashSet::new();
+    let mut out = Vec::with_capacity(queue.len());
+    let mut focus_index = None;
+
+    for item in queue {
+        let key = track_key(&item);
+        let title = normalized_track_title(&item);
+        if key == focus_key {
+            if focus_index.is_none() {
+                focus_index = Some(out.len());
+                seen_keys.insert(key);
+                if !title.is_empty() {
+                    seen_titles.insert(title);
+                }
+                out.push(item);
+            }
+            continue;
+        }
+        if !seen_keys.insert(key) {
+            continue;
+        }
+        if !title.is_empty()
+            && ((focus_title == title && focus_index.is_some())
+                || matches_known_title(&title, &seen_titles))
+        {
+            continue;
+        }
+        if !title.is_empty() {
+            seen_titles.insert(title);
+        }
+        out.push(item);
+    }
+
+    let index = match focus_index {
+        Some(idx) => idx,
+        None => {
+            out.insert(0, focus.clone());
+            0
+        }
+    };
+    (out, index)
+}
+
+fn unplayed_indices(queue: &[Value], current: usize, played: &HashSet<String>) -> Vec<usize> {
+    queue
+        .iter()
+        .enumerate()
+        .filter(|(idx, track)| {
+            if *idx == current {
+                return false;
+            }
+            if played.contains(&track_key(track)) {
+                return false;
+            }
+            let title = normalized_track_title(track);
+            title.is_empty() || !matches_known_title(&title, played)
+        })
+        .map(|(idx, _)| idx)
+        .collect()
+}
+
+fn random_usize() -> usize {
+    u64::from_le_bytes(uuid::Uuid::new_v4().as_bytes()[..8].try_into().unwrap()) as usize
 }
 
 fn moved_index(current: usize, from: usize, to: usize) -> usize {
@@ -2030,4 +2323,35 @@ fn read_method(method: &str) -> bool {
                 | "provider_ping"
                 | "add_search_query"
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dedupe_queue_removes_cross_source_duplicates_and_keeps_focus() {
+        let a_yt = json!({"source": "youtube", "id": "yt_1", "title": "HammAli & Navai — Где ты теперь и с кем (Official Video)"});
+        let a_sc = json!({"source": "soundcloud", "id": "sc_2", "title": "Где ты теперь и с кем (Баста, HammAli & Navai)"});
+        let b = json!({"source": "soundcloud", "id": "sc_3", "title": "Лампочки"});
+        let (queue, idx) = dedupe_queue(vec![a_yt.clone(), a_sc, b], &a_yt);
+        assert_eq!(idx, 0);
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue[0]["id"], "yt_1");
+        assert_eq!(queue[1]["id"], "sc_3");
+    }
+
+    #[test]
+    fn shuffle_bag_skips_already_played_keys_and_titles() {
+        let q = vec![
+            json!({"source": "soundcloud", "id": "sc_1", "title": "First Song"}),
+            json!({"source": "youtube", "id": "yt_2", "title": "First Song (Official Audio)"}),
+            json!({"source": "soundcloud", "id": "sc_3", "title": "Fresh Track"}),
+        ];
+        let mut played = HashSet::new();
+        played.insert(track_key(&q[0]));
+        played.insert(normalized_track_title(&q[0]));
+        let remaining = unplayed_indices(&q, 0, &played);
+        assert_eq!(remaining, vec![2]);
+    }
 }

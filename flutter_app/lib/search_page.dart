@@ -135,67 +135,77 @@ class _SearchPageState extends State<SearchPage> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Container(
-          padding: const EdgeInsets.all(6),
-          decoration: BoxDecoration(
-            color: p.surface,
-            borderRadius: BorderRadius.circular(18),
-            border: Border.all(
-              color: widget.focusNode.hasFocus
-                  ? p.accent.withValues(alpha: .5)
-                  : p.ink.withValues(alpha: .07),
+        TapRegion(
+          onTapOutside: (event) {
+            if (!widget.focusNode.hasFocus) return;
+            // Keep search focused when clicking the bottom playback bar;
+            // unfocus when clicking results or empty page area so Space toggles playback.
+            final screenH = MediaQuery.sizeOf(context).height;
+            if (event.position.dy < screenH - 72) {
+              widget.focusNode.unfocus();
+            }
+          },
+          child: Container(
+            padding: const EdgeInsets.all(6),
+            decoration: BoxDecoration(
+              color: p.surface,
+              borderRadius: BorderRadius.circular(18),
+              border: Border.all(
+                color: widget.focusNode.hasFocus
+                    ? p.accent.withValues(alpha: .5)
+                    : p.ink.withValues(alpha: .07),
+              ),
             ),
-          ),
-          child: Row(
-            children: [
-              const SizedBox(width: 12),
-              Glyph('search', size: 21, color: p.muted),
-              const SizedBox(width: 8),
-              Expanded(
-                child: TextField(
-                  controller: widget.controller,
-                  focusNode: widget.focusNode,
-                  maxLength: 500,
-                  textInputAction: TextInputAction.search,
-                  style: const TextStyle(fontSize: 14),
-                  onSubmitted: (_) => search(),
-                  // Playback controls should not discard the desktop search focus.
-                  onTapOutside: (_) {},
-                  decoration: InputDecoration(
-                    hintText: source == 'spotify'
-                        ? 'Посилання на трек Spotify'.tr(context)
-                        : 'Назва треку, автор або посилання'.tr(context),
-                    counterText: '',
-                    filled: false,
-                    border: InputBorder.none,
-                    enabledBorder: InputBorder.none,
-                    focusedBorder: InputBorder.none,
-                    contentPadding: const EdgeInsets.symmetric(
-                      horizontal: 8,
-                      vertical: 10,
+            child: Row(
+              children: [
+                const SizedBox(width: 12),
+                Glyph('search', size: 21, color: p.muted),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: TextField(
+                    controller: widget.controller,
+                    focusNode: widget.focusNode,
+                    maxLength: 500,
+                    textInputAction: TextInputAction.search,
+                    style: const TextStyle(fontSize: 14),
+                    onSubmitted: (_) => search(),
+                    onTapOutside: (_) {},
+                    decoration: InputDecoration(
+                      hintText: source == 'spotify'
+                          ? 'Посилання на трек Spotify'.tr(context)
+                          : 'Назва треку, автор або посилання'.tr(context),
+                      counterText: '',
+                      filled: false,
+                      border: InputBorder.none,
+                      enabledBorder: InputBorder.none,
+                      focusedBorder: InputBorder.none,
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 10,
+                      ),
                     ),
                   ),
                 ),
-              ),
-              if (draft.isNotEmpty)
-                Control(
-                  'x',
-                  'Очистити пошук'.tr(context),
-                  size: 32,
-                  glyphSize: 17,
-                  onTap: () {
-                    widget.controller.clear();
-                    search();
-                    widget.focusNode.requestFocus();
-                  },
+                if (draft.isNotEmpty)
+                  Control(
+                    'x',
+                    'Очистити пошук'.tr(context),
+                    size: 32,
+                    glyphSize: 17,
+                    onTap: () {
+                      widget.controller.clear();
+                      search();
+                      widget.focusNode.requestFocus();
+                    },
+                  ),
+                const SizedBox(width: 8),
+                ActionButton(
+                  'Знайти'.tr(context),
+                  primary: true,
+                  onTap: draft.isEmpty ? null : search,
                 ),
-              const SizedBox(width: 8),
-              ActionButton(
-                'Знайти'.tr(context),
-                primary: true,
-                onTap: draft.isEmpty ? null : search,
-              ),
-            ],
+              ],
+            ),
           ),
         ),
         const SizedBox(height: 14),

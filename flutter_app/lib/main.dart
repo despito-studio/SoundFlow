@@ -104,9 +104,12 @@ class SoundFlow extends StatelessWidget {
           ],
         ),
       ),
-      home: core.ready
-          ? UpdatePromptHost(core: core, child: Workspace(core))
-          : PortraitStartup(error: core.error),
+      home: TickerMode(
+        enabled: core.windowVisible,
+        child: core.ready
+            ? UpdatePromptHost(core: core, child: Workspace(core))
+            : PortraitStartup(error: core.error),
+      ),
     ),
   );
 }
@@ -119,7 +122,9 @@ class Workspace extends StatefulWidget {
 }
 
 class _WorkspaceState extends State<Workspace> {
-  final query = TextEditingController(), searchFocus = FocusNode();
+  final query = TextEditingController(),
+      searchFocus = FocusNode(),
+      workspaceFocus = FocusNode(debugLabel: 'Workspace');
   final scroll = ScrollController();
   String _route = 'home';
   bool _matchShown = false;
@@ -128,6 +133,7 @@ class _WorkspaceState extends State<Workspace> {
   @override
   void initState() {
     super.initState();
+    HardwareKeyboard.instance.addHandler(_onHardwareKey);
     c.openConnections = showConnections;
     if (c.arguments.contains('--edit-profile')) {
       Future<void>.delayed(const Duration(milliseconds: 900), () {
@@ -277,11 +283,48 @@ class _WorkspaceState extends State<Workspace> {
 
   @override
   void dispose() {
+    HardwareKeyboard.instance.removeHandler(_onHardwareKey);
     c.openConnections = null;
     query.dispose();
     searchFocus.dispose();
+    workspaceFocus.dispose();
     scroll.dispose();
     super.dispose();
+  }
+
+  bool _isTextInputFocused() {
+    if (searchFocus.hasFocus) return true;
+    final focus = FocusManager.instance.primaryFocus;
+    if (focus == null) return false;
+    final ctx = focus.context;
+    if (ctx == null) return false;
+    if (ctx.widget is EditableText) return true;
+    return ctx.findAncestorStateOfType<EditableTextState>() != null ||
+        ctx.findAncestorWidgetOfExactType<EditableText>() != null;
+  }
+
+  bool _onHardwareKey(KeyEvent event) {
+    if (!mounted || c.updatePromptOpen) return false;
+    if (event.logicalKey != LogicalKeyboardKey.space) return false;
+    // Let Windows deliver WM_CHAR(' ') to Search or any active TextField
+    // without pausing or resuming the currently playing track.
+    if (_isTextInputFocused()) return false;
+    if (ModalRoute.of(context)?.isCurrent == false) return false;
+    final hw = HardwareKeyboard.instance;
+    if (hw.isControlPressed ||
+        hw.isAltPressed ||
+        hw.isMetaPressed ||
+        hw.isShiftPressed) {
+      return false;
+    }
+    if (event is KeyDownEvent) {
+      c.player('toggle');
+      return true;
+    }
+    if (event is KeyRepeatEvent) {
+      return true;
+    }
+    return false;
   }
 
   String get title => switch (c.route) {
@@ -524,10 +567,14 @@ class _WorkspaceState extends State<Workspace> {
 
   @override
   Widget build(BuildContext context) {
+    final p = context.paints;
     final screenW = MediaQuery.sizeOf(context).width;
     showMatchPicker();
     if (_route != c.route) {
       _route = c.route;
+      if (c.route != 'search' && searchFocus.hasFocus) {
+        searchFocus.unfocus();
+      }
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (scroll.hasClients) scroll.jumpTo(0);
         if (c.route == 'search' && !c.updatePromptOpen) {
@@ -547,16 +594,18 @@ class _WorkspaceState extends State<Workspace> {
             redesignPrefs.setImmersive(false);
           } else if (redesignPrefs.miniPlayerOpen) {
             redesignPrefs.toggleMiniPlayer();
+          } else if (searchFocus.hasFocus) {
+            searchFocus.unfocus();
+            workspaceFocus.requestFocus();
           }
         },
         const SingleActivator(LogicalKeyboardKey.arrowLeft, alt: true): c.back,
-        const SingleActivator(LogicalKeyboardKey.space): () =>
-            c.player('toggle'),
       },
       child: Focus(
+        focusNode: workspaceFocus,
         autofocus: true,
         child: Scaffold(
-          backgroundColor: const Color(0xff141417),
+          backgroundColor: p.bar,
           body: Stack(
             children: [
               Column(
@@ -575,7 +624,7 @@ class _WorkspaceState extends State<Workspace> {
                           ),
                         Expanded(
                           child: Container(
-                            color: const Color(0xff18181c),
+                            color: p.stage,
                             child: Stack(
                               children: [
                                 LayoutBuilder(
@@ -607,12 +656,8 @@ class _WorkspaceState extends State<Workspace> {
                                           begin: Alignment.topCenter,
                                           end: Alignment.bottomCenter,
                                           colors: [
-                                            const Color(
-                                              0xff18181c,
-                                            ).withValues(alpha: .94),
-                                            const Color(
-                                              0xff18181c,
-                                            ).withValues(alpha: 0),
+                                            p.stage.withValues(alpha: .95),
+                                            p.stage.withValues(alpha: 0),
                                           ],
                                         ),
                                       ),

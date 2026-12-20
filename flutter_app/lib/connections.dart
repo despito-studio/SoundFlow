@@ -346,10 +346,10 @@ class _ConnectionsPopupState extends State<ConnectionsPopup> {
                   const SizedBox(height: 16),
                   Text(
                     error.tr(context),
-                    style: const TextStyle(
+                    style: TextStyle(
                       fontSize: 13,
                       height: 1.4,
-                      color: Color(0xffedb0a7),
+                      color: p.danger,
                     ),
                   ),
                 ],

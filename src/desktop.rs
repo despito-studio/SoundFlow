@@ -273,8 +273,26 @@ impl Desktop {
                         .provider
                         .lock()
                         .map_err(lock_error)?
-                        .call("get_playback_file", args)?;
-                    let path = PathBuf::from(value.as_str().ok_or("Недійсний аудіокеш")?)
+                        .call("get_playback_source", args)?;
+                    if value["kind"].as_str() == Some("stream") {
+                        let url = value["url"]
+                            .as_str()
+                            .filter(|u| u.starts_with("https://"))
+                            .ok_or("Недійсна адреса аудіопотоку")?;
+                        let payload = json!({
+                            "url": url,
+                            "size": value["size"].as_u64().unwrap_or(0),
+                            "chunked": value["chunked"].as_bool().unwrap_or(false),
+                            "sc_headers": value["sc_headers"].as_bool().unwrap_or(false),
+                            "cache_key": value["cache_key"].as_str().unwrap_or(url),
+                        });
+                        return Ok(json!(format!("sf-stream:{payload}")));
+                    }
+                    let raw_path = value["path"]
+                        .as_str()
+                        .or_else(|| value.as_str())
+                        .ok_or("Недійсний аудіокеш")?;
+                    let path = PathBuf::from(raw_path)
                         .canonicalize()
                         .map_err(|_| "Аудіокеш недоступний")?;
                     let root = self
@@ -690,6 +708,15 @@ impl Desktop {
             return provider.stop_if_idle(max_idle);
         }
         false
+    }
+    /// Best-effort non-blocking hint to warm the next queued track in the worker.
+    pub fn prefetch_track(&self, track: Value) {
+        if track["source"] == "local" || track["is_local"] == true || track["source"] == "spotify" {
+            return;
+        }
+        if let Ok(mut provider) = self.provider.try_lock() {
+            let _ = provider.call("prefetch_playback_file", &[track]);
+        }
     }
     pub fn record_audio(&self, report: &crate::playback::ListeningReport) -> CoreResult<Value> {
         // Persist heard time before acquiring Core, which may be waiting on a

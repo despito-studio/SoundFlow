@@ -88,12 +88,16 @@ class _DiscoveryPageState extends State<DiscoveryPage> {
       }
     }
     final p = context.paints;
+    final seenHeroKeys = <String>{};
     final allHeroPool = <Json>[
-      if (c.hasTrack) c.current,
-      ...recent,
-      ...recommendations,
-      ...youtube,
-      ...soundcloud,
+      for (final item in <Json>[
+        if (c.hasTrack) c.current,
+        ...recent,
+        ...recommendations,
+        ...youtube,
+        ...soundcloud,
+      ])
+        if (seenHeroKeys.add(trackKey(item))) item,
     ];
     final heroTrack = allHeroPool.isNotEmpty ? allHeroPool.first : null;
     final heroQueue = allHeroPool.isNotEmpty ? allHeroPool : <Json>[];

@@ -73,10 +73,8 @@ class CiderIconRail extends StatelessWidget {
     return Container(
       width: 48,
       decoration: BoxDecoration(
-        color: const Color(0xff101012),
-        border: Border(
-          right: BorderSide(color: p.ink.withValues(alpha: .06)),
-        ),
+        color: p.rail,
+        border: Border(right: BorderSide(color: p.hairline)),
       ),
       padding: const EdgeInsets.symmetric(vertical: 10),
       child: Column(
@@ -267,10 +265,8 @@ class CiderLibraryPanel extends StatelessWidget {
     return Container(
       width: 234,
       decoration: BoxDecoration(
-        color: const Color(0xff151518),
-        border: Border(
-          right: BorderSide(color: p.ink.withValues(alpha: .06)),
-        ),
+        color: p.panel,
+        border: Border(right: BorderSide(color: p.hairline)),
       ),
       child: Column(
         children: [
@@ -319,20 +315,20 @@ class CiderLibraryPanel extends StatelessWidget {
                       width: 34,
                       height: 34,
                       decoration: BoxDecoration(
-                        gradient: const LinearGradient(
+                        gradient: LinearGradient(
                           begin: Alignment.topLeft,
                           end: Alignment.bottomRight,
-                          colors: [Color(0xff2c2c34), Color(0xff1c1c22)],
+                          colors: p.isLight
+                              ? const [Color(0xffeeeff4), Color(0xffe1e3ec)]
+                              : const [Color(0xff2c2c34), Color(0xff1c1c22)],
                         ),
                         borderRadius: BorderRadius.circular(7),
-                        border: Border.all(
-                          color: Colors.white.withValues(alpha: .08),
-                        ),
+                        border: Border.all(color: p.hairline),
                       ),
-                      child: const Icon(
+                      child: Icon(
                         Icons.star_rounded,
                         size: 18,
-                        color: Color(0xfff5f5f7),
+                        color: p.ink,
                       ),
                     ),
                     title: 'Favorite Songs',
@@ -487,6 +483,8 @@ class CiderTopBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = context.paints;
+    final pillBg = p.ink.withValues(alpha: p.isLight ? .06 : .08);
+    final pillActiveBg = p.ink.withValues(alpha: p.isLight ? .13 : .18);
     Widget circleBtn(
       IconData icon,
       String tip, {
@@ -495,9 +493,7 @@ class CiderTopBar extends StatelessWidget {
     }) => Tooltip(
       message: tip,
       child: Material(
-        color: active
-            ? Colors.white.withValues(alpha: .18)
-            : Colors.white.withValues(alpha: .08),
+        color: active ? pillActiveBg : pillBg,
         shape: const CircleBorder(),
         child: InkWell(
           onTap: onTap,
@@ -511,8 +507,8 @@ class CiderTopBar extends StatelessWidget {
               color: onTap == null
                   ? p.muted.withValues(alpha: .35)
                   : active
-                  ? Colors.white
-                  : p.ink.withValues(alpha: .88),
+                  ? p.ink
+                  : p.ink.withValues(alpha: .82),
             ),
           ),
         ),
@@ -535,7 +531,7 @@ class CiderTopBar extends StatelessWidget {
             Container(
               height: 30,
               decoration: BoxDecoration(
-                color: Colors.white.withValues(alpha: .08),
+                color: pillBg,
                 borderRadius: BorderRadius.circular(15),
               ),
               child: Row(
@@ -561,7 +557,7 @@ class CiderTopBar extends StatelessWidget {
                   Container(
                     width: 1,
                     height: 14,
-                    color: Colors.white.withValues(alpha: .10),
+                    color: p.hairline,
                   ),
                   InkWell(
                     onTap: () => core.nav('home'),
@@ -574,7 +570,7 @@ class CiderTopBar extends StatelessWidget {
                       child: Icon(
                         Icons.chevron_right_rounded,
                         size: 18,
-                        color: p.muted.withValues(alpha: .6),
+                        color: p.muted.withValues(alpha: .72),
                       ),
                     ),
                   ),
@@ -594,8 +590,13 @@ class CiderTopBar extends StatelessWidget {
             if (MediaQuery.sizeOf(context).width > 980 &&
                 core.route != 'search') ...[
               Material(
-                color: Colors.white.withValues(alpha: .07),
-                borderRadius: BorderRadius.circular(15),
+                color: pillBg,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(15),
+                  side: BorderSide(
+                    color: p.isLight ? p.hairline : Colors.transparent,
+                  ),
+                ),
                 child: InkWell(
                   onTap: () => core.nav('search'),
                   borderRadius: BorderRadius.circular(15),
@@ -717,6 +718,17 @@ class CiderHeroHeader extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = context.paints;
+    final light = p.isLight;
+    final fg = light ? p.ink : Colors.white;
+    final fgSub = light
+        ? p.ink.withValues(alpha: .76)
+        : const Color(0xe6ffffff);
+    final fgPill = light
+        ? p.ink.withValues(alpha: .82)
+        : const Color(0xd9ffffff);
+    final secondaryFill = light
+        ? p.ink.withValues(alpha: .08)
+        : Colors.white.withValues(alpha: .13);
     final tone = ambientToneFor(ambientKey.isEmpty ? title : ambientKey);
     return LayoutBuilder(
       builder: (context, box) {
@@ -729,14 +741,20 @@ class CiderHeroHeader extends StatelessWidget {
             gradient: RadialGradient(
               center: const Alignment(-0.32, -0.35),
               radius: 1.28,
-              colors: [
-                tone.withValues(alpha: .46),
-                tone.withValues(alpha: .16),
-                const Color(0xff18181c).withValues(alpha: .45),
-              ],
+              colors: light
+                  ? [
+                      Color.lerp(tone, Colors.white, .76)!,
+                      Color.lerp(tone, Colors.white, .90)!,
+                      p.surface,
+                    ]
+                  : [
+                      tone.withValues(alpha: .46),
+                      tone.withValues(alpha: .16),
+                      p.stage.withValues(alpha: .45),
+                    ],
               stops: const [0.0, 0.48, 1.0],
             ),
-            border: Border.all(color: Colors.white.withValues(alpha: .06)),
+            border: Border.all(color: p.hairline),
           ),
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.end,
@@ -746,13 +764,15 @@ class CiderHeroHeader extends StatelessWidget {
                   borderRadius: BorderRadius.circular(14),
                   boxShadow: [
                     BoxShadow(
-                      color: Colors.black.withValues(alpha: .48),
-                      blurRadius: 28,
-                      offset: const Offset(0, 14),
+                      color: Colors.black.withValues(alpha: light ? .14 : .48),
+                      blurRadius: light ? 22 : 28,
+                      offset: const Offset(0, 12),
                     ),
                   ],
                   border: Border.all(
-                    color: Colors.white.withValues(alpha: .10),
+                    color: light
+                        ? p.hairline
+                        : Colors.white.withValues(alpha: .10),
                   ),
                 ),
                 child: Artwork(cover, size: artSize, radius: 13),
@@ -773,7 +793,7 @@ class CiderHeroHeader extends StatelessWidget {
                         height: 1.05,
                         letterSpacing: -1.1,
                         fontWeight: FontWeight.w700,
-                        color: Colors.white,
+                        color: fg,
                       ),
                     ),
                     const SizedBox(height: 10),
@@ -783,10 +803,12 @@ class CiderHeroHeader extends StatelessWidget {
                           width: 20,
                           height: 20,
                           decoration: BoxDecoration(
-                            color: tone.withValues(alpha: .75),
+                            color: tone.withValues(alpha: .82),
                             shape: BoxShape.circle,
                             border: Border.all(
-                              color: Colors.white.withValues(alpha: .28),
+                              color: light
+                                  ? Colors.black.withValues(alpha: .10)
+                                  : Colors.white.withValues(alpha: .28),
                             ),
                           ),
                           child: const Icon(
@@ -801,10 +823,10 @@ class CiderHeroHeader extends StatelessWidget {
                             subtitle,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
+                            style: TextStyle(
                               fontSize: 13.5,
                               fontWeight: FontWeight.w500,
-                              color: Color(0xe6ffffff),
+                              color: fgSub,
                             ),
                           ),
                         ),
@@ -822,18 +844,22 @@ class CiderHeroHeader extends StatelessWidget {
                               vertical: 3.5,
                             ),
                             decoration: BoxDecoration(
-                              color: Colors.black.withValues(alpha: .28),
+                              color: light
+                                  ? Colors.white.withValues(alpha: .72)
+                                  : Colors.black.withValues(alpha: .28),
                               borderRadius: BorderRadius.circular(12),
                               border: Border.all(
-                                color: Colors.white.withValues(alpha: .10),
+                                color: light
+                                    ? p.hairline
+                                    : Colors.white.withValues(alpha: .10),
                               ),
                             ),
                             child: Text(
                               pill,
-                              style: const TextStyle(
+                              style: TextStyle(
                                 fontSize: 10.5,
                                 fontWeight: FontWeight.w600,
-                                color: Color(0xd9ffffff),
+                                color: fgPill,
                               ),
                             ),
                           ),
@@ -843,7 +869,7 @@ class CiderHeroHeader extends StatelessWidget {
                     Row(
                       children: [
                         Material(
-                          color: Colors.white,
+                          color: light ? p.ink : Colors.white,
                           borderRadius: BorderRadius.circular(18),
                           child: InkWell(
                             onTap: onPlay,
@@ -856,19 +882,23 @@ class CiderHeroHeader extends StatelessWidget {
                                 ),
                                 child: Row(
                                   mainAxisSize: MainAxisSize.min,
-                                  children: const [
+                                  children: [
                                     Icon(
                                       Icons.play_arrow_rounded,
                                       size: 20,
-                                      color: Color(0xff111113),
+                                      color: light
+                                          ? Colors.white
+                                          : const Color(0xff111113),
                                     ),
-                                    SizedBox(width: 5),
+                                    const SizedBox(width: 5),
                                     Text(
                                       'Play',
                                       style: TextStyle(
                                         fontSize: 13,
                                         fontWeight: FontWeight.w700,
-                                        color: Color(0xff111113),
+                                        color: light
+                                            ? Colors.white
+                                            : const Color(0xff111113),
                                       ),
                                     ),
                                   ],
@@ -879,7 +909,7 @@ class CiderHeroHeader extends StatelessWidget {
                         ),
                         const SizedBox(width: 10),
                         Material(
-                          color: Colors.white.withValues(alpha: .13),
+                          color: secondaryFill,
                           borderRadius: BorderRadius.circular(18),
                           child: InkWell(
                             onTap: onShuffle,
@@ -892,19 +922,19 @@ class CiderHeroHeader extends StatelessWidget {
                                 ),
                                 child: Row(
                                   mainAxisSize: MainAxisSize.min,
-                                  children: const [
+                                  children: [
                                     Icon(
                                       Icons.shuffle_rounded,
                                       size: 16,
-                                      color: Colors.white,
+                                      color: fg,
                                     ),
-                                    SizedBox(width: 6),
+                                    const SizedBox(width: 6),
                                     Text(
                                       'Shuffle',
                                       style: TextStyle(
                                         fontSize: 13,
                                         fontWeight: FontWeight.w600,
-                                        color: Colors.white,
+                                        color: fg,
                                       ),
                                     ),
                                   ],
@@ -916,30 +946,32 @@ class CiderHeroHeader extends StatelessWidget {
                         const Spacer(),
                         if (onAdd != null)
                           Material(
-                            color: Colors.white.withValues(alpha: .11),
+                            color: secondaryFill,
                             borderRadius: BorderRadius.circular(18),
                             child: InkWell(
                               onTap: onAdd,
                               borderRadius: BorderRadius.circular(18),
-                              child: const SizedBox(
+                              child: SizedBox(
                                 height: 34,
                                 child: Padding(
-                                  padding: EdgeInsets.symmetric(horizontal: 14),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 14,
+                                  ),
                                   child: Row(
                                     mainAxisSize: MainAxisSize.min,
                                     children: [
                                       Icon(
                                         Icons.add_rounded,
                                         size: 16,
-                                        color: Colors.white,
+                                        color: fg,
                                       ),
-                                      SizedBox(width: 4),
+                                      const SizedBox(width: 4),
                                       Text(
                                         'Add',
                                         style: TextStyle(
                                           fontSize: 12.5,
                                           fontWeight: FontWeight.w600,
-                                          color: Colors.white,
+                                          color: fg,
                                         ),
                                       ),
                                     ],
@@ -951,7 +983,7 @@ class CiderHeroHeader extends StatelessWidget {
                         if (onMore != null) ...[
                           const SizedBox(width: 8),
                           Material(
-                            color: Colors.white.withValues(alpha: .11),
+                            color: secondaryFill,
                             shape: const CircleBorder(),
                             child: InkWell(
                               onTap: onMore,
@@ -962,7 +994,7 @@ class CiderHeroHeader extends StatelessWidget {
                                 child: Icon(
                                   Icons.more_horiz_rounded,
                                   size: 18,
-                                  color: p.ink,
+                                  color: fg,
                                 ),
                               ),
                             ),
@@ -1010,10 +1042,8 @@ class CiderQueuePanel extends StatelessWidget {
         return Container(
           width: 278,
           decoration: BoxDecoration(
-            color: const Color(0xff141417),
-            border: Border(
-              left: BorderSide(color: p.ink.withValues(alpha: .06)),
-            ),
+            color: p.panel,
+            border: Border(left: BorderSide(color: p.hairline)),
           ),
           child: Column(
             children: [
@@ -1025,11 +1055,9 @@ class CiderQueuePanel extends StatelessWidget {
                     margin: const EdgeInsets.fromLTRB(10, 10, 10, 8),
                     padding: const EdgeInsets.all(10),
                     decoration: BoxDecoration(
-                      color: const Color(0xff1b1b20),
+                      color: p.elevated,
                       borderRadius: BorderRadius.circular(12),
-                      border: Border.all(
-                        color: Colors.white.withValues(alpha: .08),
-                      ),
+                      border: Border.all(color: p.hairline),
                     ),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
@@ -1046,11 +1074,11 @@ class CiderQueuePanel extends StatelessWidget {
                                     trackTitle(track, context).toUpperCase(),
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
+                                    style: TextStyle(
                                       fontFamily: SoundFlowType.heading,
                                       fontSize: 12,
                                       fontWeight: FontWeight.w700,
-                                      color: Colors.white,
+                                      color: p.ink,
                                     ),
                                   ),
                                   const SizedBox(height: 2),
@@ -1069,7 +1097,8 @@ class CiderQueuePanel extends StatelessWidget {
                             const SizedBox(width: 6),
                             MiniEqBars(
                               playing: playing,
-                              color: Colors.white.withValues(alpha: .9),
+                              color: p.ink.withValues(alpha: .9),
+                              readSpectrum: core.readSpectrum,
                             ),
                           ],
                         ),
@@ -1094,12 +1123,8 @@ class CiderQueuePanel extends StatelessWidget {
                             child: LinearProgressIndicator(
                               value: frac,
                               minHeight: 3,
-                              backgroundColor: Colors.white.withValues(
-                                alpha: .14,
-                              ),
-                              valueColor: const AlwaysStoppedAnimation<Color>(
-                                Colors.white,
-                              ),
+                              backgroundColor: p.ink.withValues(alpha: .12),
+                              valueColor: AlwaysStoppedAnimation<Color>(p.ink),
                             ),
                           ),
                         ),
@@ -1227,52 +1252,81 @@ class CiderQueuePanel extends StatelessWidget {
                           ),
                         ),
                       )
-                    : ListView.builder(
+                    : ReorderableListView.builder(
                         padding: const EdgeInsets.symmetric(horizontal: 8),
+                        buildDefaultDragHandles: false,
                         itemCount: upcoming.length,
                         itemExtent: 52,
+                        proxyDecorator: (child, index, animation) => Material(
+                          color: p.elevated,
+                          elevation: 6,
+                          borderRadius: BorderRadius.circular(8),
+                          child: child,
+                        ),
+                        onReorderItem: (oldIndex, newIndex) {
+                          if (oldIndex == newIndex ||
+                              oldIndex < 0 ||
+                              oldIndex >= upcoming.length ||
+                              newIndex < 0 ||
+                              newIndex >= upcoming.length) {
+                            return;
+                          }
+                          core.action('queue_move', {
+                            'from': upcoming[oldIndex].$1,
+                            'to': upcoming[newIndex].$1,
+                          });
+                        },
                         itemBuilder: (context, idx) {
                           final (absIndex, item) = upcoming[idx];
-                          return Material(
-                            color: Colors.transparent,
-                            borderRadius: BorderRadius.circular(8),
-                            child: InkWell(
-                              onTap: () => core.action('queue_play', {
-                                'index': absIndex,
-                              }),
+                          return ReorderableDragStartListener(
+                            key: ValueKey('q-$absIndex-${trackKey(item)}'),
+                            index: idx,
+                            child: Material(
+                              color: Colors.transparent,
                               borderRadius: BorderRadius.circular(8),
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 6,
-                                  vertical: 5,
-                                ),
-                                child: Row(
-                                  children: [
-                                    Artwork(
-                                      trackCover(item),
-                                      size: 38,
-                                      radius: 6,
-                                    ),
-                                    const SizedBox(width: 10),
-                                    Expanded(
-                                      child: Column(
-                                        mainAxisAlignment:
-                                            MainAxisAlignment.center,
-                                        crossAxisAlignment:
-                                            CrossAxisAlignment.start,
-                                        children: [
-                                          Text(
-                                            trackTitle(item, context),
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: TextStyle(
-                                              fontSize: 12,
-                                              fontWeight: FontWeight.w600,
-                                              color: p.ink,
+                              child: InkWell(
+                                onTap: () => core.action('queue_play', {
+                                  'index': absIndex,
+                                }),
+                                borderRadius: BorderRadius.circular(8),
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 6,
+                                    vertical: 5,
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      Icon(
+                                        Icons.drag_indicator_rounded,
+                                        size: 13,
+                                        color: p.muted.withValues(alpha: .42),
+                                      ),
+                                      const SizedBox(width: 4),
+                                      Artwork(
+                                        trackCover(item),
+                                        size: 38,
+                                        radius: 6,
+                                      ),
+                                      const SizedBox(width: 10),
+                                      Expanded(
+                                        child: Column(
+                                          mainAxisAlignment:
+                                              MainAxisAlignment.center,
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.start,
+                                          children: [
+                                            Text(
+                                              trackTitle(item, context),
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: TextStyle(
+                                                fontSize: 12,
+                                                fontWeight: FontWeight.w600,
+                                                color: p.ink,
+                                              ),
                                             ),
-                                          ),
-                                          const SizedBox(height: 1.5),
-                                          Text(
+                                            const SizedBox(height: 1.5),
+                                            Text(
                                             trackArtist(item, context),
                                             maxLines: 1,
                                             overflow: TextOverflow.ellipsis,
@@ -1302,7 +1356,8 @@ class CiderQueuePanel extends StatelessWidget {
                                 ),
                               ),
                             ),
-                          );
+                          ),
+                        );
                         },
                       ),
               ),
@@ -1394,10 +1449,8 @@ class CiderBottomBar extends StatelessWidget {
           height: 68,
           padding: const EdgeInsets.symmetric(horizontal: 14),
           decoration: BoxDecoration(
-            color: const Color(0xff131316),
-            border: Border(
-              top: BorderSide(color: p.ink.withValues(alpha: .07)),
-            ),
+            color: p.bar,
+            border: Border(top: BorderSide(color: p.hairline)),
           ),
           child: Row(
             children: [
@@ -1454,7 +1507,7 @@ class CiderBottomBar extends StatelessWidget {
                                       ? Icons.star_rounded
                                       : Icons.star_border_rounded,
                                   size: 18,
-                                  color: liked ? Colors.white : p.muted,
+                                  color: liked ? p.ink : p.muted,
                                 ),
                                 onPressed: () => core.action('like', track),
                               ),
@@ -1499,7 +1552,7 @@ class CiderBottomBar extends StatelessWidget {
                           visualDensity: VisualDensity.compact,
                           iconSize: 16,
                           color: core.settings['shuffle'] == true
-                              ? Colors.white
+                              ? p.ink
                               : p.muted,
                           icon: const Icon(Icons.shuffle_rounded),
                           onPressed: () => core.player('shuffle'),
@@ -1516,7 +1569,7 @@ class CiderBottomBar extends StatelessWidget {
                         ),
                         const SizedBox(width: 4),
                         Material(
-                          color: Colors.white,
+                          color: p.ink,
                           shape: const CircleBorder(),
                           child: InkWell(
                             onTap: hasTrack
@@ -1531,7 +1584,7 @@ class CiderBottomBar extends StatelessWidget {
                                     ? Icons.pause_rounded
                                     : Icons.play_arrow_rounded,
                                 size: 20,
-                                color: const Color(0xff111113),
+                                color: p.canvas,
                               ),
                             ),
                           ),
@@ -1552,7 +1605,7 @@ class CiderBottomBar extends StatelessWidget {
                           visualDensity: VisualDensity.compact,
                           iconSize: 16,
                           color: (core.settings['repeat'] ?? 'off') != 'off'
-                              ? Colors.white
+                              ? p.ink
                               : p.muted,
                           icon: Icon(
                             core.settings['repeat'] == 'one'
@@ -1584,10 +1637,13 @@ class CiderBottomBar extends StatelessWidget {
                               progress: frac,
                               volume: vol,
                               mode: redesignPrefs.vizMode,
-                              accent: Color.lerp(Colors.white, tone, .35)!,
+                              accent: p.isLight
+                                  ? Color.lerp(p.ink, tone, .38)!
+                                  : Color.lerp(Colors.white, tone, .35)!,
                               muted: p.muted,
                               height: 18,
                               seed: trackKey(track).hashCode,
+                              readSpectrum: core.readSpectrum,
                               onSeekFraction: dur > 0
                                   ? (f) => core.command({
                                       'type': 'seek',
@@ -1614,12 +1670,101 @@ class CiderBottomBar extends StatelessWidget {
                 ),
               ),
 
-              // Right Volume + Stage / Mini-Player / Island Controls
+              // Right Volume + Sleep Timer + Stage / Mini-Player / Island Controls
               SizedBox(
-                width: 240,
+                width: 288,
                 child: Row(
                   mainAxisAlignment: MainAxisAlignment.end,
                   children: [
+                    PopupMenuButton<String>(
+                      tooltip: core.sleepActive
+                          ? 'Sleep Timer (${core.sleepLabel})'
+                          : 'Sleep Timer',
+                      color: p.elevated,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12),
+                        side: BorderSide(color: p.hairline),
+                      ),
+                      onSelected: (choice) {
+                        if (choice == 'off') {
+                          core.cancelSleepTimer();
+                        } else if (choice == 'end') {
+                          core.setSleepEndOfTrack();
+                        } else {
+                          final mins = int.tryParse(choice) ?? 0;
+                          core.setSleepMinutes(mins);
+                        }
+                      },
+                      itemBuilder: (_) => [
+                        PopupMenuItem(
+                          value: '15',
+                          child: Text('15 minutes', style: TextStyle(color: p.ink)),
+                        ),
+                        PopupMenuItem(
+                          value: '30',
+                          child: Text('30 minutes', style: TextStyle(color: p.ink)),
+                        ),
+                        PopupMenuItem(
+                          value: '45',
+                          child: Text('45 minutes', style: TextStyle(color: p.ink)),
+                        ),
+                        PopupMenuItem(
+                          value: '60',
+                          child: Text('60 minutes', style: TextStyle(color: p.ink)),
+                        ),
+                        PopupMenuItem(
+                          value: 'end',
+                          child: Text(
+                            'End of current track',
+                            style: TextStyle(color: p.ink),
+                          ),
+                        ),
+                        if (core.sleepActive) ...[
+                          const PopupMenuDivider(),
+                          const PopupMenuItem(
+                            value: 'off',
+                            child: Text(
+                              'Turn off timer',
+                              style: TextStyle(color: Color(0xfffa2d48)),
+                            ),
+                          ),
+                        ],
+                      ],
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 4,
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              core.sleepActive
+                                  ? Icons.bedtime_rounded
+                                  : Icons.bedtime_outlined,
+                              size: 16,
+                              color: core.sleepActive
+                                  ? const Color(0xfffa2d48)
+                                  : p.muted,
+                            ),
+                            if (core.sleepActive) ...[
+                              const SizedBox(width: 4),
+                              Text(
+                                core.sleepLabel,
+                                style: const TextStyle(
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w700,
+                                  color: Color(0xfffa2d48),
+                                  fontFeatures: [
+                                    ui.FontFeature.tabularFigures(),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                    ),
                     IconButton(
                       tooltip: 'Add to Playlist',
                       visualDensity: VisualDensity.compact,
@@ -1632,9 +1777,7 @@ class CiderBottomBar extends StatelessWidget {
                       tooltip: 'Immersive Stage',
                       visualDensity: VisualDensity.compact,
                       iconSize: 17,
-                      color: redesignPrefs.immersiveOpen
-                          ? Colors.white
-                          : p.muted,
+                      color: redesignPrefs.immersiveOpen ? p.ink : p.muted,
                       icon: const Icon(Icons.format_quote_rounded),
                       onPressed: redesignPrefs.toggleImmersive,
                     ),
@@ -1711,26 +1854,43 @@ class CiderImmersiveOverlay extends StatelessWidget {
           if (!hasTrack) 'Play any song to enter Immersive Stage',
         ];
 
+        final light = p.isLight;
+        final fg = light ? p.ink : Colors.white;
+        final fgMuted = light
+            ? p.ink.withValues(alpha: .65)
+            : const Color(0xb8ffffff);
+        final fgSub = light
+            ? p.ink.withValues(alpha: .58)
+            : const Color(0xa6ffffff);
+
         return Positioned.fill(
           child: Container(
             margin: const EdgeInsets.all(14),
             decoration: BoxDecoration(
-              color: const Color(0xff141418),
+              color: light ? Colors.white : const Color(0xff141418),
               borderRadius: BorderRadius.circular(18),
               gradient: RadialGradient(
                 center: const Alignment(-0.25, -0.15),
                 radius: 1.35,
-                colors: [
-                  Color.lerp(tone, const Color(0xff141418), .32)!,
-                  Color.lerp(tone, const Color(0xff141418), .74)!,
-                  const Color(0xff141418),
-                ],
+                colors: light
+                    ? [
+                        Color.lerp(tone, Colors.white, .80)!,
+                        Color.lerp(tone, Colors.white, .92)!,
+                        Colors.white,
+                      ]
+                    : [
+                        Color.lerp(tone, const Color(0xff141418), .32)!,
+                        Color.lerp(tone, const Color(0xff141418), .74)!,
+                        const Color(0xff141418),
+                      ],
                 stops: const [0.0, 0.55, 1.0],
               ),
-              border: Border.all(color: Colors.white.withValues(alpha: .12)),
+              border: Border.all(
+                color: light ? p.hairline : Colors.white.withValues(alpha: .12),
+              ),
               boxShadow: [
                 BoxShadow(
-                  color: Colors.black.withValues(alpha: .72),
+                  color: Colors.black.withValues(alpha: light ? .16 : .72),
                   blurRadius: 48,
                   offset: const Offset(0, 20),
                 ),
@@ -1746,7 +1906,9 @@ class CiderImmersiveOverlay extends StatelessWidget {
                       Container(
                         padding: const EdgeInsets.all(3),
                         decoration: BoxDecoration(
-                          color: Colors.black.withValues(alpha: .28),
+                          color: light
+                              ? p.ink.withValues(alpha: .06)
+                              : Colors.black.withValues(alpha: .28),
                           borderRadius: BorderRadius.circular(10),
                         ),
                         child: Row(
@@ -1755,45 +1917,48 @@ class CiderImmersiveOverlay extends StatelessWidget {
                             _tabBtn(
                               'Focus View',
                               !redesignPrefs.immersiveVisualizerTab,
-                              () =>
-                                  redesignPrefs.setImmersiveVisualizerTab(false),
+                              () => redesignPrefs.setImmersiveVisualizerTab(
+                                false,
+                              ),
+                              fg: fg,
+                              light: light,
                             ),
                             _tabBtn(
                               'Live Visualizer',
                               redesignPrefs.immersiveVisualizerTab,
                               () =>
                                   redesignPrefs.setImmersiveVisualizerTab(true),
+                              fg: fg,
+                              light: light,
                             ),
                           ],
                         ),
                       ),
                       const Spacer(),
                       Material(
-                        color: Colors.white.withValues(alpha: .12),
+                        color: light
+                            ? p.ink.withValues(alpha: .08)
+                            : Colors.white.withValues(alpha: .12),
                         borderRadius: BorderRadius.circular(16),
                         child: InkWell(
                           onTap: () => redesignPrefs.setImmersive(false),
                           borderRadius: BorderRadius.circular(16),
-                          child: const Padding(
-                            padding: EdgeInsets.symmetric(
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
                               horizontal: 14,
                               vertical: 6,
                             ),
                             child: Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [
-                                Icon(
-                                  Icons.close_rounded,
-                                  size: 15,
-                                  color: Colors.white,
-                                ),
-                                SizedBox(width: 5),
+                                Icon(Icons.close_rounded, size: 15, color: fg),
+                                const SizedBox(width: 5),
                                 Text(
                                   'Close (Esc)',
                                   style: TextStyle(
                                     fontSize: 12,
                                     fontWeight: FontWeight.w600,
-                                    color: Colors.white,
+                                    color: fg,
                                   ),
                                 ),
                               ],
@@ -1823,7 +1988,7 @@ class CiderImmersiveOverlay extends StatelessWidget {
                                   boxShadow: [
                                     BoxShadow(
                                       color: Colors.black.withValues(
-                                        alpha: .52,
+                                        alpha: light ? .16 : .52,
                                       ),
                                       blurRadius: 34,
                                       offset: const Offset(0, 16),
@@ -1843,20 +2008,20 @@ class CiderImmersiveOverlay extends StatelessWidget {
                                 children: [
                                   Text(
                                     clock(pos),
-                                    style: const TextStyle(
+                                    style: TextStyle(
                                       fontSize: 11,
-                                      color: Color(0xb8ffffff),
-                                      fontFeatures: [
+                                      color: fgMuted,
+                                      fontFeatures: const [
                                         ui.FontFeature.tabularFigures(),
                                       ],
                                     ),
                                   ),
                                   Text(
                                     _remainingClock(pos, dur),
-                                    style: const TextStyle(
+                                    style: TextStyle(
                                       fontSize: 11,
-                                      color: Color(0xb8ffffff),
-                                      fontFeatures: [
+                                      color: fgMuted,
+                                      fontFeatures: const [
                                         ui.FontFeature.tabularFigures(),
                                       ],
                                     ),
@@ -1881,11 +2046,11 @@ class CiderImmersiveOverlay extends StatelessWidget {
                                 textAlign: TextAlign.center,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
+                                style: TextStyle(
                                   fontFamily: SoundFlowType.heading,
                                   fontSize: 15,
                                   fontWeight: FontWeight.w700,
-                                  color: Colors.white,
+                                  color: fg,
                                 ),
                               ),
                               const SizedBox(height: 4),
@@ -1896,10 +2061,7 @@ class CiderImmersiveOverlay extends StatelessWidget {
                                 textAlign: TextAlign.center,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                  fontSize: 12,
-                                  color: Color(0xa6ffffff),
-                                ),
+                                style: TextStyle(fontSize: 12, color: fgSub),
                               ),
                               const SizedBox(height: 18),
                               Row(
@@ -1907,14 +2069,14 @@ class CiderImmersiveOverlay extends StatelessWidget {
                                 children: [
                                   IconButton(
                                     onPressed: () => core.player('previous'),
-                                    icon: const Icon(
+                                    icon: Icon(
                                       Icons.skip_previous_rounded,
-                                      color: Colors.white,
+                                      color: fg,
                                     ),
                                   ),
                                   const SizedBox(width: 8),
                                   Material(
-                                    color: Colors.white,
+                                    color: fg,
                                     shape: const CircleBorder(),
                                     child: InkWell(
                                       onTap: () => core.player('toggle'),
@@ -1927,7 +2089,9 @@ class CiderImmersiveOverlay extends StatelessWidget {
                                               ? Icons.pause_rounded
                                               : Icons.play_arrow_rounded,
                                           size: 26,
-                                          color: const Color(0xff111113),
+                                          color: light
+                                              ? Colors.white
+                                              : const Color(0xff111113),
                                         ),
                                       ),
                                     ),
@@ -1935,9 +2099,9 @@ class CiderImmersiveOverlay extends StatelessWidget {
                                   const SizedBox(width: 8),
                                   IconButton(
                                     onPressed: () => core.player('next'),
-                                    icon: const Icon(
+                                    icon: Icon(
                                       Icons.skip_next_rounded,
-                                      color: Colors.white,
+                                      color: fg,
                                     ),
                                   ),
                                 ],
@@ -1960,9 +2124,7 @@ class CiderImmersiveOverlay extends StatelessWidget {
                                       style: TextStyle(
                                         fontSize: 13,
                                         fontWeight: FontWeight.w600,
-                                        color: Colors.white.withValues(
-                                          alpha: .7,
-                                        ),
+                                        color: fg.withValues(alpha: .72),
                                       ),
                                     ),
                                     const SizedBox(height: 18),
@@ -1973,12 +2135,11 @@ class CiderImmersiveOverlay extends StatelessWidget {
                                       mode: redesignPrefs.vizMode == 'off'
                                           ? 'bars'
                                           : redesignPrefs.vizMode,
-                                      accent: Colors.white,
-                                      muted: Colors.white.withValues(
-                                        alpha: .45,
-                                      ),
+                                      accent: fg,
+                                      muted: fg.withValues(alpha: .35),
                                       height: 140,
                                       seed: trackKey(track).hashCode,
+                                      readSpectrum: core.readSpectrum,
                                       onSeekFraction: dur > 0
                                           ? (f) => core.command({
                                               'type': 'seek',
@@ -2001,8 +2162,11 @@ class CiderImmersiveOverlay extends StatelessWidget {
                                             child: _tabBtn(
                                               m.$2,
                                               redesignPrefs.vizMode == m.$1,
-                                              () =>
-                                                  redesignPrefs.setVizMode(m.$1),
+                                              () => redesignPrefs.setVizMode(
+                                                m.$1,
+                                              ),
+                                              fg: fg,
+                                              light: light,
                                             ),
                                           ),
                                       ],
@@ -2032,13 +2196,13 @@ class CiderImmersiveOverlay extends StatelessWidget {
                                             height: 1.18,
                                             letterSpacing: -0.6,
                                             fontWeight: FontWeight.w700,
-                                            color: Colors.white.withValues(
+                                            color: fg.withValues(
                                               alpha: switch (i) {
                                                 0 => 1.0,
-                                                1 => 0.56,
-                                                2 => 0.36,
-                                                3 => 0.24,
-                                                _ => 0.14,
+                                                1 => 0.62,
+                                                2 => 0.42,
+                                                3 => 0.28,
+                                                _ => 0.18,
                                               },
                                             ),
                                           ),
@@ -2052,12 +2216,11 @@ class CiderImmersiveOverlay extends StatelessWidget {
                                         progress: frac,
                                         volume: vol,
                                         mode: redesignPrefs.vizMode,
-                                        accent: Colors.white.withValues(
-                                          alpha: .88,
-                                        ),
+                                        accent: fg.withValues(alpha: .88),
                                         muted: p.muted,
                                         height: 26,
                                         seed: trackKey(track).hashCode,
+                                        readSpectrum: core.readSpectrum,
                                       ),
                                     ),
                                   ],
@@ -2075,8 +2238,16 @@ class CiderImmersiveOverlay extends StatelessWidget {
     );
   }
 
-  Widget _tabBtn(String label, bool active, VoidCallback onTap) => Material(
-    color: active ? Colors.white.withValues(alpha: .18) : Colors.transparent,
+  Widget _tabBtn(
+    String label,
+    bool active,
+    VoidCallback onTap, {
+    required Color fg,
+    required bool light,
+  }) => Material(
+    color: active
+        ? fg.withValues(alpha: light ? .12 : .18)
+        : Colors.transparent,
     borderRadius: BorderRadius.circular(8),
     child: InkWell(
       onTap: onTap,
@@ -2088,7 +2259,7 @@ class CiderImmersiveOverlay extends StatelessWidget {
           style: TextStyle(
             fontSize: 12,
             fontWeight: FontWeight.w600,
-            color: active ? Colors.white : Colors.white.withValues(alpha: .65),
+            color: active ? fg : fg.withValues(alpha: .65),
           ),
         ),
       ),
@@ -2127,12 +2298,12 @@ class CiderMiniPlayerCard extends StatelessWidget {
           child: Container(
             width: 244,
             decoration: BoxDecoration(
-              color: const Color(0xff141418),
+              color: p.elevated,
               borderRadius: BorderRadius.circular(14),
-              border: Border.all(color: Colors.white.withValues(alpha: .12)),
+              border: Border.all(color: p.hairline),
               boxShadow: [
                 BoxShadow(
-                  color: Colors.black.withValues(alpha: .65),
+                  color: Colors.black.withValues(alpha: p.isLight ? .16 : .65),
                   blurRadius: 30,
                   offset: const Offset(0, 12),
                 ),
@@ -2207,9 +2378,9 @@ class CiderMiniPlayerCard extends StatelessWidget {
                                     trackArtist(track, context),
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
+                                    style: const TextStyle(
                                       fontSize: 10.5,
-                                      color: p.muted,
+                                      color: Color(0xc8ffffff),
                                     ),
                                   ),
                                 ],
@@ -2251,10 +2422,8 @@ class CiderMiniPlayerCard extends StatelessWidget {
                         child: LinearProgressIndicator(
                           value: frac,
                           minHeight: 3,
-                          backgroundColor: Colors.white.withValues(alpha: .15),
-                          valueColor: const AlwaysStoppedAnimation<Color>(
-                            Colors.white,
-                          ),
+                          backgroundColor: p.ink.withValues(alpha: .14),
+                          valueColor: AlwaysStoppedAnimation<Color>(p.ink),
                         ),
                       ),
                       const SizedBox(height: 5),
@@ -2290,14 +2459,14 @@ class CiderMiniPlayerCard extends StatelessWidget {
                           IconButton(
                             visualDensity: VisualDensity.compact,
                             iconSize: 19,
-                            color: Colors.white,
+                            color: p.ink,
                             onPressed: () => core.player('previous'),
                             icon: const Icon(Icons.fast_rewind_rounded),
                           ),
                           IconButton(
                             visualDensity: VisualDensity.compact,
                             iconSize: 26,
-                            color: Colors.white,
+                            color: p.ink,
                             onPressed: () => core.player('toggle'),
                             icon: Icon(
                               playing
@@ -2308,7 +2477,7 @@ class CiderMiniPlayerCard extends StatelessWidget {
                           IconButton(
                             visualDensity: VisualDensity.compact,
                             iconSize: 19,
-                            color: Colors.white,
+                            color: p.ink,
                             onPressed: () => core.player('next'),
                             icon: const Icon(Icons.fast_forward_rounded),
                           ),

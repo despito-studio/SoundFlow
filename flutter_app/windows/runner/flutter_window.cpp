@@ -1,6 +1,7 @@
 #include "flutter_window.h"
 #include <dwmapi.h>
 #include <commdlg.h>
+#include <shellapi.h>
 #include <flutter_windows.h>
 #include "utils.h"
 #include <algorithm>
@@ -85,6 +86,7 @@ bool FlutterWindow::OnCreate() {
   destroying_ = false;
   if (!Win32Window::OnCreate()) return false;
   if (!is_island_) {
+    DragAcceptFiles(GetHandle(), TRUE);
     foreground_hook_ = SetWinEventHook(EVENT_SYSTEM_FOREGROUND,
         EVENT_SYSTEM_FOREGROUND, nullptr, ForegroundEvent, 0, 0, WINEVENT_OUTOFCONTEXT);
     minimize_hook_ = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART,
@@ -136,7 +138,8 @@ void FlutterWindow::HandleMethod(
   const auto& name = call.method_name();
   const auto args = call.arguments();
   if (name == "show") {
-    ShowWindow(GetHandle(), SW_RESTORE);
+    ShowWindow(GetHandle(), SW_SHOW);
+    if (IsIconic(GetHandle())) ShowWindow(GetHandle(), SW_RESTORE);
     SetForegroundWindow(GetHandle());
     NotifyWindowVisibility(true);
   } else if (name == "trim-memory") {
@@ -150,7 +153,7 @@ void FlutterWindow::HandleMethod(
   } else if (name == "theme") {
     BOOL dark = Boolean(args);
     DwmSetWindowAttribute(GetHandle(), 20, &dark, sizeof(dark));
-    COLORREF caption = dark ? RGB(16,16,18) : RGB(245,245,247);
+    COLORREF caption = dark ? RGB(16,16,18) : RGB(255,255,255);
     DwmSetWindowAttribute(GetHandle(), 35, &caption, sizeof(caption));
   } else if (name == "pick-image") {
     wchar_t path[32768]{};
@@ -165,7 +168,8 @@ void FlutterWindow::HandleMethod(
     return;
   } else if (name == "show-main") {
     if (main_window) {
-      ShowWindow(main_window->GetHandle(), SW_RESTORE);
+      ShowWindow(main_window->GetHandle(), SW_SHOW);
+      if (IsIconic(main_window->GetHandle())) ShowWindow(main_window->GetHandle(), SW_RESTORE);
       SetForegroundWindow(main_window->GetHandle());
       main_window->NotifyWindowVisibility(true);
     }
@@ -519,6 +523,25 @@ LRESULT FlutterWindow::MessageHandler(HWND hwnd, UINT message, WPARAM wparam, LP
     reinterpret_cast<WINDOWPOS*>(lparam)->flags &= ~SWP_HIDEWINDOW;
   if (is_island_ && message == WM_CLOSE) {
     if (main_window) main_window->HideIsland();
+    return 0;
+  }
+  if (!is_island_ && message == WM_DROPFILES) {
+    HDROP drop = reinterpret_cast<HDROP>(wparam);
+    const UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+    flutter::EncodableList paths;
+    const UINT limit = std::min<UINT>(count, 64);
+    for (UINT i = 0; i < limit; ++i) {
+      const UINT needed = DragQueryFileW(drop, i, nullptr, 0);
+      if (needed == 0 || needed >= 32768) continue;
+      std::wstring wide(needed, L'\0');
+      if (DragQueryFileW(drop, i, wide.data(), needed + 1) > 0) {
+        paths.emplace_back(Utf8FromUtf16(wide.c_str()));
+      }
+    }
+    DragFinish(drop);
+    if (!paths.empty() && channel_) {
+      channel_->InvokeMethod("dropped-files", std::make_unique<Value>(paths));
+    }
     return 0;
   }
   if (!is_island_ && message == WM_TIMER) {

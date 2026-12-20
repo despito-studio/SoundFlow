@@ -28,13 +28,26 @@ class Paints extends ThemeExtension<Paints> {
     Color(0xff9bbcff),
   );
   static const day = Paints(
-    Color(0xfff5f5f7),
-    Colors.white,
-    Color(0xffe8e8ee),
-    Color(0xff191a20),
-    Color(0xff60616b),
+    Color(0xffffffff),
+    Color(0xfff4f4f7),
+    Color(0xffe8e8ef),
+    Color(0xff111114),
+    Color(0xff595a66),
     Color(0xff285bbf),
   );
+  bool get isLight => canvas.computeLuminance() > 0.5;
+  Color get rail =>
+      isLight ? const Color(0xfff7f7fa) : Color.lerp(canvas, Colors.black, 0.16)!;
+  Color get panel =>
+      isLight ? const Color(0xfffafafd) : Color.lerp(canvas, surface, 0.36)!;
+  Color get stage =>
+      isLight ? const Color(0xffffffff) : Color.lerp(canvas, surface, 0.72)!;
+  Color get bar =>
+      isLight ? const Color(0xffffffff) : Color.lerp(canvas, Colors.black, 0.08)!;
+  Color get elevated => isLight ? const Color(0xffffffff) : surface;
+  Color get hairline => ink.withValues(alpha: isLight ? 0.10 : 0.07);
+  Color get danger =>
+      isLight ? const Color(0xffc9303e) : const Color(0xffedb0a7);
   static Paints forScheme(String scheme) => switch (scheme) {
     'light' => day,
     'rose' => const Paints(
@@ -107,10 +120,18 @@ ThemeData soundflowTheme(bool dark, bool reduced, {String? scheme}) {
     brightness: dark ? Brightness.dark : Brightness.light,
     fontFamily: SoundFlowType.body,
     scaffoldBackgroundColor: p.canvas,
+    canvasColor: p.elevated,
+    cardColor: p.surface,
     colorScheme: ColorScheme.fromSeed(
       seedColor: p.accent,
       brightness: dark ? Brightness.dark : Brightness.light,
       surface: p.surface,
+      onSurface: p.ink,
+    ),
+    popupMenuTheme: PopupMenuThemeData(
+      color: p.elevated,
+      surfaceTintColor: Colors.transparent,
+      textStyle: TextStyle(fontSize: 13.5, color: p.ink),
     ),
     extensions: [p],
     splashFactory: NoSplash.splashFactory,
@@ -153,7 +174,7 @@ ThemeData soundflowTheme(bool dark, bool reduced, {String? scheme}) {
       activeTrackColor: p.ink,
       inactiveTrackColor: dark
           ? const Color(0xff646671)
-          : const Color(0xff858692),
+          : const Color(0xffd0d1d9),
       thumbColor: p.ink,
       overlayShape: SliderComponentShape.noOverlay,
       thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 4),
@@ -507,8 +528,8 @@ class _AlbumCardState extends State<AlbumCard> {
               color: widget.playing
                   ? p.accent
                   : hover
-                  ? Colors.white.withValues(alpha: .18)
-                  : Colors.white.withValues(alpha: .08),
+                  ? p.ink.withValues(alpha: p.isLight ? .22 : .18)
+                  : p.ink.withValues(alpha: p.isLight ? .10 : .08),
               width: widget.playing ? 1.5 : 1,
             ),
           ),
@@ -1232,7 +1253,7 @@ class _ErrorNoticeState extends State<ErrorNotice>
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              const Glyph('info', size: 18, color: Color(0xffedb0a7)),
+              Glyph('info', size: 18, color: context.paints.danger),
               const SizedBox(width: 12),
               Flexible(
                 child: Text(

@@ -778,6 +778,54 @@ impl Core {
         self.local_files.clear();
         self.restore_local_files();
     }
+    pub fn register_dropped_files(&mut self, paths: &[PathBuf]) -> Vec<Value> {
+        let mut tracks = Vec::new();
+        for raw in paths {
+            let Ok(canonical) = raw.canonicalize() else {
+                continue;
+            };
+            if !canonical.is_file() || !is_audio(&canonical) {
+                continue;
+            }
+            if let Some(parent) = canonical.parent() {
+                let parent_buf = parent.to_path_buf();
+                if !self.approved_roots.contains(&parent_buf) {
+                    self.approved_roots.push(parent_buf);
+                }
+            }
+            let path_text = canonical.to_string_lossy().to_string();
+            let digest = Sha256::digest(path_text.as_bytes());
+            let mut hex = String::with_capacity(16);
+            for byte in &digest[..8] {
+                use std::fmt::Write;
+                let _ = write!(&mut hex, "{byte:02x}");
+            }
+            let id = format!("local_{hex}");
+            let title = canonical
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Local track")
+                .to_string();
+            let track = json!({
+                "id": id,
+                "title": title,
+                "artist": "Local file",
+                "duration": 0,
+                "duration_formatted": "0:00",
+                "thumbnail": "",
+                "source": "local",
+                "is_local": true,
+                "path": path_text,
+            });
+            self.local_files.insert(id.clone(), canonical);
+            self.library
+                .data
+                .track_catalog
+                .insert(id, track.clone());
+            tracks.push(track);
+        }
+        tracks
+    }
     pub fn local_path(&self, track: &Value) -> CoreResult<PathBuf> {
         let id = track["id"].as_str().ok_or("Недійсний локальний трек")?;
         let path = self
