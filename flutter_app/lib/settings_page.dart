@@ -180,6 +180,24 @@ class _SettingsPageState extends State<SettingsPage> {
           'reduced_motion',
           false,
         ),
+        _toggle(
+          context,
+          'Очищувати назви треків'.tr(context),
+          'Прибирати (Official Video), [HQ], (Audio) у списках і плеєрі.'.tr(
+            context,
+          ),
+          'clean_titles_enabled',
+          true,
+        ),
+        _toggle(
+          context,
+          'Адаптивний акцент треку'.tr(context),
+          'Підфарбовувати прогрес-бар і підсвітку в тон поточного треку.'.tr(
+            context,
+          ),
+          'adaptive_accent_enabled',
+          true,
+        ),
       ]),
     ],
   );
@@ -328,6 +346,15 @@ class _SettingsPageState extends State<SettingsPage> {
         ),
         _toggle(
           context,
+          'Пропуск початкової тиші'.tr(context),
+          'Миттєво пропускає порожні секунди на початку кліпів YouTube.'.tr(
+            context,
+          ),
+          'trim_silence_enabled',
+          true,
+        ),
+        _toggle(
+          context,
           'Автовідтворення'.tr(context),
           'Схожі треки після завершення черги.'.tr(context),
           'infinite_autoplay',
@@ -339,6 +366,14 @@ class _SettingsPageState extends State<SettingsPage> {
           'Показувати музику, яку ти слухаєш.'.tr(context),
           'discord_rpc_enabled',
           true,
+        ),
+        _toggle(
+          context,
+          'Експорт для OBS / стрімів'.tr(context),
+          'Записує now-playing.txt і now-playing.json у %APPDATA%\\app.soundflow.desktop.'
+              .tr(context),
+          'streamer_export_enabled',
+          false,
         ),
       ]),
     ],
@@ -368,8 +403,14 @@ class _SettingsPageState extends State<SettingsPage> {
       _heading(context, 'Клавіатурні скорочення'.tr(context)),
       _group(context, [
         for (final shortcut in [
-          ('Пошук'.tr(context), 'Ctrl  K'),
+          ('Command Palette / Пошук'.tr(context), 'Ctrl  K'),
           ('Відтворення / пауза'.tr(context), 'Space'),
+          ('Перемотка ±5 сек'.tr(context), 'Shift  ← / →'),
+          ('Immersive Stage / Лірикс'.tr(context), 'F'),
+          ('Перемкнути візуалізатор'.tr(context), 'V'),
+          ('Sound FX / Еквалайзер'.tr(context), 'D'),
+          ('A–B Loop (Точка A / B / Скинути)'.tr(context), '[  ·  ]  ·  \\'),
+          ('Додати в улюблене'.tr(context), 'Ctrl  L'),
           ('Dynamic Island', 'Ctrl  Alt  M'),
           ('Island із фокусом'.tr(context), 'Ctrl  Alt  Shift  M'),
         ])

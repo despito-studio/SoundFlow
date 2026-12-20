@@ -29,7 +29,7 @@ fn default_settings() -> Map<String, Value> {
         "auto_update_install":true,"restore_playback_enabled":true,
         "volume_norm_enabled":true,"direct_paste_enabled":true,"smart_cache_enabled":true,
         "offline_download_enabled":true,"infinite_autoplay":true,"discord_rpc_enabled":true,"theme":"dark",
-        "language":"uk","accent":"blue","playback_speed":1.0,"onboarding_completed":false,"import_prompt_disabled":false})
+        "language":"uk","accent":"blue","playback_speed":1.0,"dsp_mode":"pure","dsp_bass_db":0.0,"dsp_treble_db":0.0,"dsp_reverb_mix":0.0,"dsp_spatial_width":1.0,"trim_silence_enabled":true,"clean_titles_enabled":true,"adaptive_accent_enabled":true,"streamer_export_enabled":false,"onboarding_completed":false,"import_prompt_disabled":false})
     .as_object()
     .unwrap()
     .clone()
@@ -501,6 +501,25 @@ impl LibraryStore {
                     if value
                         .as_f64()
                         .is_some_and(|v| v.is_finite() && (0.5..=2.0).contains(&v)) => {}
+                "dsp_mode"
+                    if ["pure", "bass", "slowed", "nightcore", "spatial", "custom"]
+                        .contains(&value.as_str().unwrap_or_default()) => {}
+                "dsp_bass_db"
+                    if value
+                        .as_f64()
+                        .is_some_and(|v| v.is_finite() && (0.0..=9.0).contains(&v)) => {}
+                "dsp_treble_db"
+                    if value
+                        .as_f64()
+                        .is_some_and(|v| v.is_finite() && (-4.0..=6.0).contains(&v)) => {}
+                "dsp_reverb_mix"
+                    if value
+                        .as_f64()
+                        .is_some_and(|v| v.is_finite() && (0.0..=0.65).contains(&v)) => {}
+                "dsp_spatial_width"
+                    if value
+                        .as_f64()
+                        .is_some_and(|v| v.is_finite() && (0.5..=1.8).contains(&v)) => {}
                 "volume"
                     if value
                         .as_f64()
@@ -534,6 +553,10 @@ impl LibraryStore {
                 | "offline_download_enabled"
                 | "infinite_autoplay"
                 | "discord_rpc_enabled"
+                | "trim_silence_enabled"
+                | "clean_titles_enabled"
+                | "adaptive_accent_enabled"
+                | "streamer_export_enabled"
                 | "onboarding_completed"
                 | "import_prompt_disabled"
                     if value.is_boolean() => {}

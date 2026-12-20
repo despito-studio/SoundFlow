@@ -118,6 +118,28 @@ const Map<String, String> englishCore = {
   'Колір інтерфейсу': 'Interface color',
   'Іконка': 'Icon',
   'На робочому столі та панелі задач': 'On the desktop and taskbar',
+  'Очищувати назви треків': 'Clean track titles',
+  'Прибирати (Official Video), [HQ], (Audio) у списках і плеєрі.':
+      'Strip (Official Video), [HQ], (Audio) clutter in lists and player.',
+  'Адаптивний акцент треку': 'Adaptive track accent',
+  'Підфарбовувати прогрес-бар і підсвітку в тон поточного треку.':
+      'Tint progress bar and subtle glow to match the current track.',
+  'Пропуск початкової тиші': 'Trim intro silence',
+  'Миттєво пропускає порожні секунди на початку кліпів YouTube.':
+      'Instantly skip dead silence at the start of YouTube uploads.',
+  'Експорт для OBS / стрімів': 'OBS / Streamer export',
+  'Записує now-playing.txt і now-playing.json у %APPDATA%\\app.soundflow.desktop.':
+      'Writes now-playing.txt and now-playing.json into %APPDATA%\\app.soundflow.desktop.',
+  'Command Palette / Пошук': 'Command Palette / Search',
+  'Перемотка ±5 сек': 'Seek ±5 sec',
+  'Immersive Stage / Лірикс': 'Immersive Stage / Lyrics',
+  'Перемкнути візуалізатор': 'Cycle visualizer',
+  'Sound FX / Еквалайзер': 'Sound FX / Equalizer',
+  'A–B Loop (Точка A / B / Скинути)': 'A–B Loop (Mark A / B / Clear)',
+  'Шукаємо текст пісні…': 'Searching lyrics…',
+  'Текст для цього треку не знайдено': 'No lyrics found for this track',
+  'Повторити пошук': 'Retry search',
+  'Інструментальна композиція': 'Instrumental track',
   'Анімації': 'Animations',
   'Менше руху': 'Reduce motion',
   'Спокійні переходи без переміщення елементів.':

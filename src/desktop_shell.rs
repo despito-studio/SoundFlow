@@ -649,16 +649,20 @@ mod windows {
         for (target, ch) in data.szTip.iter_mut().zip("SoundFlow".encode_utf16()) {
             *target = ch;
         }
-        let available = Shell_NotifyIconW(NIM_ADD, &data) != 0;
+        let mut available = false;
+        for attempt in 0..3 {
+            if Shell_NotifyIconW(NIM_ADD, &data) != 0 {
+                available = true;
+                break;
+            }
+            if attempt < 2 {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+        }
         context.available.store(available, Ordering::Release);
         if available {
             data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
             Shell_NotifyIconW(NIM_SETVERSION, &data);
-        } else {
-            context.events.send(ShellEvent::Error(
-                "Не вдалося додати SoundFlow до системного трею. Вікно залишається доступним."
-                    .into(),
-            ));
         }
     }
 

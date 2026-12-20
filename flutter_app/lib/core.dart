@@ -11,6 +11,7 @@ import 'package:animate_icons/animate_icons.dart';
 
 import 'anicry_motion.dart';
 import 'l10n.dart';
+import 'text_polish.dart';
 
 typedef Json = Map<String, dynamic>;
 typedef _RequestNative = Pointer<Utf8> Function(Pointer<Uint8>, IntPtr);
@@ -240,6 +241,29 @@ class Core extends ChangeNotifier {
   String get scheme => settings['theme']?.toString() ?? 'dark';
   bool get dark => scheme != 'light';
   bool get reduced => settings['reduced_motion'] == true;
+  bool get cleanTitlesEnabled => settings['clean_titles_enabled'] != false;
+  bool get adaptiveAccentEnabled => settings['adaptive_accent_enabled'] != false;
+  bool get trimSilenceEnabled => settings['trim_silence_enabled'] != false;
+  bool get streamerExportEnabled => settings['streamer_export_enabled'] == true;
+  String get dspMode => settings['dsp_mode']?.toString() ?? 'pure';
+  double get dspBassDb => (settings['dsp_bass_db'] as num?)?.toDouble() ?? 0.0;
+  double get dspTrebleDb => (settings['dsp_treble_db'] as num?)?.toDouble() ?? 0.0;
+  double get dspReverbMix => (settings['dsp_reverb_mix'] as num?)?.toDouble() ?? 0.0;
+  double get dspSpatialWidth => (settings['dsp_spatial_width'] as num?)?.toDouble() ?? 1.0;
+  double get playbackSpeed => (settings['playback_speed'] as num?)?.toDouble() ?? 1.0;
+  double? get loopA => (playback.value['loop_a'] as num?)?.toDouble();
+  double? get loopB => (playback.value['loop_b'] as num?)?.toDouble();
+  bool get dspActive =>
+      dspMode != 'pure' ||
+      dspBassDb.abs() >= 0.05 ||
+      dspTrebleDb.abs() >= 0.05 ||
+      dspReverbMix >= 0.01 ||
+      (dspSpatialWidth - 1.0).abs() >= 0.02 ||
+      (playbackSpeed - 1.0).abs() >= 0.01;
+  String displayTitle(Json t, [BuildContext? context]) =>
+      cleanDisplayTitle(trackTitle(t, context), enabled: cleanTitlesEnabled);
+  String displayArtist(Json t, [BuildContext? context]) =>
+      cleanDisplayArtist(trackArtist(t, context));
   bool get playing => playback.value['playing'] == true;
   String get playerStatus => playback.value['status']?.toString() ?? '';
   bool get hasTrack => current.isNotEmpty;
@@ -669,6 +693,93 @@ class Core extends ChangeNotifier {
         value == false) {
       action('update-cancel');
     }
+  }
+
+  void updateSettingsPatch(Json patch) {
+    if (patch.isEmpty) return;
+    settings = {...settings, ...patch};
+    notifyListeners();
+    command({'type': 'settings', 'patch': patch});
+  }
+
+  void applyDspPreset(String mode) {
+    final patch = switch (mode) {
+      'bass' => {
+        'dsp_mode': 'bass',
+        'playback_speed': 1.0,
+        'dsp_bass_db': 5.5,
+        'dsp_treble_db': 0.5,
+        'dsp_reverb_mix': 0.0,
+        'dsp_spatial_width': 1.05,
+      },
+      'slowed' => {
+        'dsp_mode': 'slowed',
+        'playback_speed': 0.85,
+        'dsp_bass_db': 2.0,
+        'dsp_treble_db': -1.0,
+        'dsp_reverb_mix': 0.36,
+        'dsp_spatial_width': 1.22,
+      },
+      'nightcore' => {
+        'dsp_mode': 'nightcore',
+        'playback_speed': 1.22,
+        'dsp_bass_db': 1.0,
+        'dsp_treble_db': 2.5,
+        'dsp_reverb_mix': 0.0,
+        'dsp_spatial_width': 1.08,
+      },
+      'spatial' => {
+        'dsp_mode': 'spatial',
+        'playback_speed': 1.0,
+        'dsp_bass_db': 1.5,
+        'dsp_treble_db': 1.0,
+        'dsp_reverb_mix': 0.15,
+        'dsp_spatial_width': 1.50,
+      },
+      _ => {
+        'dsp_mode': 'pure',
+        'playback_speed': 1.0,
+        'dsp_bass_db': 0.0,
+        'dsp_treble_db': 0.0,
+        'dsp_reverb_mix': 0.0,
+        'dsp_spatial_width': 1.0,
+      },
+    };
+    updateSettingsPatch(patch);
+  }
+
+  void setAbLoop(double? start, double? end) {
+    command({'type': 'ab-loop', 'start': start, 'end': end});
+  }
+
+  void markLoopA() {
+    if (!hasTrack) return;
+    final pos = (playback.value['position'] as num?)?.toDouble() ?? 0.0;
+    final existingB = loopB;
+    setAbLoop(pos, (existingB != null && existingB > pos + 0.25) ? existingB : null);
+  }
+
+  void markLoopB() {
+    if (!hasTrack) return;
+    final pos = (playback.value['position'] as num?)?.toDouble() ?? 0.0;
+    final existingA = loopA ?? 0.0;
+    if (pos > existingA + 0.25) {
+      setAbLoop(existingA, pos);
+    } else {
+      setAbLoop(pos, null);
+    }
+  }
+
+  void clearLoop() => setAbLoop(null, null);
+
+  void seekBy(double deltaSeconds) {
+    if (!hasTrack) return;
+    final pos = (playback.value['position'] as num?)?.toDouble() ?? 0.0;
+    final dur = (playback.value['duration'] as num?)?.toDouble() ?? 0.0;
+    final next = dur > 0
+        ? (pos + deltaSeconds).clamp(0.0, dur)
+        : (pos + deltaSeconds).clamp(0.0, 999999.0);
+    command({'type': 'seek', 'value': next});
   }
 
   void search(String query, String source) =>

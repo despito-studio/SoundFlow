@@ -181,6 +181,8 @@ struct Shared {
     expected_track: Mutex<Option<String>>,
     previous_volume: Mutex<f32>,
     audio_settings: Mutex<Option<(f32, f32, bool, bool)>>,
+    dsp_settings: Mutex<Option<(u32, u32, u32, u32, bool)>>,
+    streamer_last: Mutex<String>,
     snapshot_sequence: AtomicU64,
     applied_snapshot: AtomicU64,
     desired_playing: AtomicBool,
@@ -235,6 +237,8 @@ impl NativeSession {
                 expected_track: Mutex::new(None),
                 previous_volume: Mutex::new(0.8),
                 audio_settings: Mutex::new(None),
+                dsp_settings: Mutex::new(None),
+                streamer_last: Mutex::new(String::new()),
                 snapshot_sequence: AtomicU64::new(0),
                 applied_snapshot: AtomicU64::new(0),
                 desired_playing: AtomicBool::new(false),
@@ -356,6 +360,13 @@ impl NativeSession {
 
     pub fn snapshot_value(&self) -> Value {
         let state = self.state();
+        let player = json!({
+            "track": state.player.track, "playing": state.player.playing,
+            "loading": state.player.loading, "position": state.player.position,
+            "duration": state.player.duration, "volume": state.player.volume,
+            "status": state.player.status,
+            "loop_a": state.player.loop_a, "loop_b": state.player.loop_b
+        });
         json!({
             "library": state.library, "settings": state.settings, "cloud": state.cloud,
             "stats": state.stats, "accounts": state.accounts, "home": state.home,
@@ -373,12 +384,7 @@ impl NativeSession {
             "last_method": state.last_method, "last_result": state.last_result,
             "revision": state.revision,
             "update": self.updater.snapshot(),
-            "player": {
-                "track": state.player.track, "playing": state.player.playing,
-                "loading": state.player.loading, "position": state.player.position,
-                "duration": state.player.duration, "volume": state.player.volume,
-                "status": state.player.status
-            }
+            "player": player
         })
     }
 
@@ -505,7 +511,9 @@ impl NativeSession {
             "position": state.player.position,
             "duration": state.player.duration,
             "volume": state.player.volume,
-            "status": state.player.status
+            "status": state.player.status,
+            "loop_a": state.player.loop_a,
+            "loop_b": state.player.loop_b
         });
         sync_value(previous, &mut set, "player", &player);
 
@@ -1635,6 +1643,109 @@ impl NativeSession {
             self.discord.set_enabled(wanted.3);
         }
         *applied = Some(wanted);
+
+        let bass = settings["dsp_bass_db"].as_f64().unwrap_or(0.0) as f32;
+        let treble = settings["dsp_treble_db"].as_f64().unwrap_or(0.0) as f32;
+        let reverb = settings["dsp_reverb_mix"].as_f64().unwrap_or(0.0) as f32;
+        let width = settings["dsp_spatial_width"].as_f64().unwrap_or(1.0) as f32;
+        let trim = settings["trim_silence_enabled"].as_bool().unwrap_or(true);
+        let wanted_dsp = (
+            bass.to_bits(),
+            treble.to_bits(),
+            reverb.to_bits(),
+            width.to_bits(),
+            trim,
+        );
+        let mut applied_dsp = lock(&self.shared.dsp_settings);
+        if *applied_dsp != Some(wanted_dsp) {
+            self.audio.set_dsp(bass, treble, reverb, width, trim);
+            *applied_dsp = Some(wanted_dsp);
+        }
+    }
+
+    pub fn set_loop(&self, start: Option<f64>, end: Option<f64>) {
+        let mut state = self.state();
+        let dur = state.player.duration.max(0.0);
+        let clamp_pos = |v: f64| if dur > 0.0 { v.clamp(0.0, dur) } else { v.max(0.0) };
+        let clean_a = start.filter(|v| v.is_finite() && *v >= 0.0).map(clamp_pos);
+        let clean_b = end.filter(|v| v.is_finite() && *v >= 0.0).map(clamp_pos);
+        match (clean_a, clean_b) {
+            (Some(a), Some(b)) if b > a + 0.25 => {
+                state.player.loop_a = Some(a);
+                state.player.loop_b = Some(b);
+            }
+            (Some(a), None) => {
+                state.player.loop_a = Some(a);
+                state.player.loop_b = None;
+            }
+            _ => {
+                state.player.loop_a = None;
+                state.player.loop_b = None;
+            }
+        }
+        let (out_a, out_b) = (state.player.loop_a, state.player.loop_b);
+        state.revision += 1;
+        drop(state);
+        self.audio.set_loop(out_a, out_b);
+    }
+
+    fn export_streamer_now_playing(&self, player: &PlayerState, enabled: bool) {
+        if !enabled {
+            return;
+        }
+        let (key, title, artist, source, cover) = match player.track.as_ref() {
+            Some(t) => (
+                track_key(t),
+                t["title"].as_str().unwrap_or("").to_string(),
+                t["artist"]
+                    .as_str()
+                    .or_else(|| t["uploader"].as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                t["source"].as_str().unwrap_or("").to_string(),
+                t["thumbnail"]
+                    .as_str()
+                    .or_else(|| t["cover"].as_str())
+                    .unwrap_or("")
+                    .to_string(),
+            ),
+            None => (
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+            ),
+        };
+        let sig = format!("{key}|{}|{title}|{artist}", player.playing);
+        let mut last = lock(&self.shared.streamer_last);
+        if *last == sig {
+            return;
+        }
+        *last = sig;
+        drop(last);
+        let Some(root) = self.checkpoint_dir.parent() else {
+            return;
+        };
+        let line = if player.playing && !title.is_empty() {
+            if artist.is_empty() {
+                title.clone()
+            } else {
+                format!("{artist} — {title}")
+            }
+        } else {
+            String::new()
+        };
+        let _ = std::fs::write(root.join("now-playing.txt"), line);
+        let payload = json!({
+            "playing": player.playing,
+            "title": title,
+            "artist": artist,
+            "source": source,
+            "cover": cover,
+            "duration": player.duration,
+        });
+        let _ = std::fs::write(root.join("now-playing.json"), payload.to_string());
     }
 
     fn apply_result(&self, job: &RpcJob, result: Result<Value, String>) {
@@ -2012,11 +2123,17 @@ impl NativeSession {
                         player.duration,
                     );
                     let mut state = self.state();
+                    let streamer_enabled = state.settings["streamer_export_enabled"]
+                        .as_bool()
+                        .unwrap_or(false);
                     player.volume = state.settings["volume"]
                         .as_f64()
                         .unwrap_or(player.volume as f64) as f32;
+                    let exported = player.clone();
                     state.player = player;
                     state.revision += 1;
+                    drop(state);
+                    self.export_streamer_now_playing(&exported, streamer_enabled);
                 }
                 AudioEvent::Finished => {
                     if !self.shared.resolving.load(Ordering::Acquire)

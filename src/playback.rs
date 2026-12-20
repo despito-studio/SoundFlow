@@ -73,6 +73,295 @@ fn fft_stage_twiddles() -> &'static [(f32, f32); 9] {
     })
 }
 
+/// Lock-free real-time DSP parameters shared between `AudioPlayer` and `NormalizedSource`.
+pub struct DspParams {
+    bass_db: AtomicU32,
+    treble_db: AtomicU32,
+    reverb_mix: AtomicU32,
+    spatial_width: AtomicU32,
+    trim_silence: AtomicBool,
+    revision: AtomicU32,
+}
+
+impl DspParams {
+    pub fn new() -> Self {
+        Self {
+            bass_db: AtomicU32::new(0.0f32.to_bits()),
+            treble_db: AtomicU32::new(0.0f32.to_bits()),
+            reverb_mix: AtomicU32::new(0.0f32.to_bits()),
+            spatial_width: AtomicU32::new(1.0f32.to_bits()),
+            trim_silence: AtomicBool::new(true),
+            revision: AtomicU32::new(1),
+        }
+    }
+
+    pub fn update(
+        &self,
+        bass_db: f32,
+        treble_db: f32,
+        reverb_mix: f32,
+        spatial_width: f32,
+        trim_silence: bool,
+    ) {
+        self.bass_db
+            .store(bass_db.clamp(0.0, 9.0).to_bits(), Ordering::Relaxed);
+        self.treble_db
+            .store(treble_db.clamp(-4.0, 6.0).to_bits(), Ordering::Relaxed);
+        self.reverb_mix
+            .store(reverb_mix.clamp(0.0, 0.65).to_bits(), Ordering::Relaxed);
+        self.spatial_width
+            .store(spatial_width.clamp(0.5, 1.8).to_bits(), Ordering::Relaxed);
+        self.trim_silence.store(trim_silence, Ordering::Relaxed);
+        self.revision.fetch_add(1, Ordering::Release);
+    }
+
+    #[inline]
+    fn snapshot(&self) -> (u32, f32, f32, f32, f32) {
+        let rev = self.revision.load(Ordering::Acquire);
+        (
+            rev,
+            f32::from_bits(self.bass_db.load(Ordering::Relaxed)),
+            f32::from_bits(self.treble_db.load(Ordering::Relaxed)),
+            f32::from_bits(self.reverb_mix.load(Ordering::Relaxed)),
+            f32::from_bits(self.spatial_width.load(Ordering::Relaxed)),
+        )
+    }
+
+    #[inline]
+    fn trim_silence(&self) -> bool {
+        self.trim_silence.load(Ordering::Relaxed)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BiquadCoeffs {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+}
+
+impl BiquadCoeffs {
+    const BYPASS: Self = Self {
+        b0: 1.0,
+        b1: 0.0,
+        b2: 0.0,
+        a1: 0.0,
+        a2: 0.0,
+    };
+
+    fn low_shelf(sample_rate: f32, freq_hz: f32, gain_db: f32) -> Self {
+        if gain_db.abs() < 0.05 {
+            return Self::BYPASS;
+        }
+        let sr = sample_rate.max(8_000.0);
+        let a = 10.0f32.powf(gain_db / 40.0);
+        let w0 = TAU * (freq_hz.min(sr * 0.42)) / sr;
+        let (sin_w, cos_w) = w0.sin_cos();
+        let alpha = sin_w / 2.0 * std::f32::consts::SQRT_2;
+        let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+        let a0 = (a + 1.0) + (a - 1.0) * cos_w + two_sqrt_a_alpha;
+        let inv_a0 = 1.0 / a0;
+        Self {
+            b0: (a * ((a + 1.0) - (a - 1.0) * cos_w + two_sqrt_a_alpha)) * inv_a0,
+            b1: (2.0 * a * ((a - 1.0) - (a + 1.0) * cos_w)) * inv_a0,
+            b2: (a * ((a + 1.0) - (a - 1.0) * cos_w - two_sqrt_a_alpha)) * inv_a0,
+            a1: (-2.0 * ((a - 1.0) + (a + 1.0) * cos_w)) * inv_a0,
+            a2: ((a + 1.0) + (a - 1.0) * cos_w - two_sqrt_a_alpha) * inv_a0,
+        }
+    }
+
+    fn high_shelf(sample_rate: f32, freq_hz: f32, gain_db: f32) -> Self {
+        if gain_db.abs() < 0.05 {
+            return Self::BYPASS;
+        }
+        let sr = sample_rate.max(8_000.0);
+        let a = 10.0f32.powf(gain_db / 40.0);
+        let w0 = TAU * (freq_hz.min(sr * 0.42)) / sr;
+        let (sin_w, cos_w) = w0.sin_cos();
+        let alpha = sin_w / 2.0 * std::f32::consts::SQRT_2;
+        let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+        let a0 = (a + 1.0) - (a - 1.0) * cos_w + two_sqrt_a_alpha;
+        let inv_a0 = 1.0 / a0;
+        Self {
+            b0: (a * ((a + 1.0) + (a - 1.0) * cos_w + two_sqrt_a_alpha)) * inv_a0,
+            b1: (-2.0 * a * ((a - 1.0) + (a + 1.0) * cos_w)) * inv_a0,
+            b2: (a * ((a + 1.0) + (a - 1.0) * cos_w - two_sqrt_a_alpha)) * inv_a0,
+            a1: (2.0 * ((a - 1.0) - (a + 1.0) * cos_w)) * inv_a0,
+            a2: ((a + 1.0) - (a - 1.0) * cos_w - two_sqrt_a_alpha) * inv_a0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct BiquadState {
+    z1: f32,
+    z2: f32,
+}
+
+impl BiquadState {
+    #[inline]
+    fn process(&mut self, x: f32, c: &BiquadCoeffs) -> f32 {
+        let y = c.b0 * x + self.z1;
+        self.z1 = c.b1 * x - c.a1 * y + self.z2;
+        self.z2 = c.b2 * x - c.a2 * y;
+        y
+    }
+
+    fn reset(&mut self) {
+        self.z1 = 0.0;
+        self.z2 = 0.0;
+    }
+}
+
+struct CombFilter {
+    buf: Vec<f32>,
+    idx: usize,
+    filter_store: f32,
+}
+
+impl CombFilter {
+    fn new(len: usize) -> Self {
+        Self {
+            buf: vec![0.0; len.max(16)],
+            idx: 0,
+            filter_store: 0.0,
+        }
+    }
+
+    #[inline]
+    fn process(&mut self, input: f32) -> f32 {
+        let output = self.buf[self.idx];
+        // One-pole lowpass damping gives a warm, velvety hall tail.
+        self.filter_store = output * 0.68 + self.filter_store * 0.32;
+        self.buf[self.idx] = input + self.filter_store * 0.80;
+        self.idx += 1;
+        if self.idx >= self.buf.len() {
+            self.idx = 0;
+        }
+        output
+    }
+
+    fn clear(&mut self) {
+        self.buf.fill(0.0);
+        self.filter_store = 0.0;
+    }
+}
+
+struct AllpassFilter {
+    buf: Vec<f32>,
+    idx: usize,
+}
+
+impl AllpassFilter {
+    fn new(len: usize) -> Self {
+        Self {
+            buf: vec![0.0; len.max(16)],
+            idx: 0,
+        }
+    }
+
+    #[inline]
+    fn process(&mut self, input: f32) -> f32 {
+        let buffered = self.buf[self.idx];
+        let output = -input + buffered;
+        self.buf[self.idx] = input + buffered * 0.5;
+        self.idx += 1;
+        if self.idx >= self.buf.len() {
+            self.idx = 0;
+        }
+        output
+    }
+
+    fn clear(&mut self) {
+        self.buf.fill(0.0);
+    }
+}
+
+/// Compact Freeverb-inspired stereo reverb, allocated lazily only when `reverb_mix > 0`.
+struct StereoReverb {
+    combs_l: [CombFilter; 4],
+    combs_r: [CombFilter; 4],
+    allpass_l: [AllpassFilter; 2],
+    allpass_r: [AllpassFilter; 2],
+}
+
+impl StereoReverb {
+    fn new(sample_rate: u32) -> Self {
+        let scale = (sample_rate.max(8_000) as f32) / 44_100.0;
+        let s = |base: usize| ((base as f32 * scale).round() as usize).max(16);
+        const SPREAD: usize = 23;
+        Self {
+            combs_l: [
+                CombFilter::new(s(1116)),
+                CombFilter::new(s(1188)),
+                CombFilter::new(s(1277)),
+                CombFilter::new(s(1356)),
+            ],
+            combs_r: [
+                CombFilter::new(s(1116 + SPREAD)),
+                CombFilter::new(s(1188 + SPREAD)),
+                CombFilter::new(s(1277 + SPREAD)),
+                CombFilter::new(s(1356 + SPREAD)),
+            ],
+            allpass_l: [AllpassFilter::new(s(556)), AllpassFilter::new(s(441))],
+            allpass_r: [
+                AllpassFilter::new(s(556 + SPREAD)),
+                AllpassFilter::new(s(441 + SPREAD)),
+            ],
+        }
+    }
+
+    #[inline]
+    fn process_stereo(&mut self, l: f32, r: f32, mix: f32) -> (f32, f32) {
+        let mono_in = (l + r) * 0.14;
+        let mut wet_l = 0.0f32;
+        let mut wet_r = 0.0f32;
+        for c in &mut self.combs_l {
+            wet_l += c.process(mono_in);
+        }
+        for c in &mut self.combs_r {
+            wet_r += c.process(mono_in);
+        }
+        for ap in &mut self.allpass_l {
+            wet_l = ap.process(wet_l);
+        }
+        for ap in &mut self.allpass_r {
+            wet_r = ap.process(wet_r);
+        }
+        let dry = 1.0 - mix * 0.42;
+        (l * dry + wet_l * mix, r * dry + wet_r * mix)
+    }
+
+    fn clear(&mut self) {
+        for c in &mut self.combs_l {
+            c.clear();
+        }
+        for c in &mut self.combs_r {
+            c.clear();
+        }
+        for ap in &mut self.allpass_l {
+            ap.clear();
+        }
+        for ap in &mut self.allpass_r {
+            ap.clear();
+        }
+    }
+}
+
+/// Smooth C1 soft-clipper: bit-transparent below 0.85, warm analog limiting up to 1.0.
+#[inline]
+fn soft_clip(x: f32) -> f32 {
+    let ax = x.abs();
+    if ax <= 0.85 {
+        x
+    } else {
+        let over = (ax - 0.85) / 0.15;
+        x.signum() * (0.85 + 0.15 * (over / (1.0 + over)))
+    }
+}
+
 /// Lock-free 32-band audio spectrum shared between the audio mixer thread and FFI.
 pub struct SpectrumState {
     bands: [AtomicU32; SPECTRUM_BANDS],
@@ -555,6 +844,8 @@ pub struct PlayerState {
     pub volume: f32,
     /// Short user-facing note while the loader retries a transient failure.
     pub status: String,
+    pub loop_a: Option<f64>,
+    pub loop_b: Option<f64>,
 }
 impl Default for PlayerState {
     fn default() -> Self {
@@ -566,6 +857,8 @@ impl Default for PlayerState {
             duration: 0.0,
             volume: 0.8,
             status: String::new(),
+            loop_a: None,
+            loop_b: None,
         }
     }
 }
@@ -620,6 +913,10 @@ enum Command {
     Volume(f32),
     Speed(f32),
     Normalize(bool),
+    SetLoop {
+        start: Option<f64>,
+        end: Option<f64>,
+    },
     Identity(String),
     Stop,
     Drain(Sender<Option<ListeningReport>>),
@@ -637,6 +934,7 @@ pub struct AudioPlayer {
     speed: Arc<AtomicU32>,
     normalize: Arc<AtomicBool>,
     spectrum: Arc<SpectrumState>,
+    dsp: Arc<DspParams>,
 }
 impl AudioPlayer {
     pub fn new() -> (Self, Receiver<AudioEvent>) {
@@ -650,9 +948,11 @@ impl AudioPlayer {
         let speed = Arc::new(AtomicU32::new(1.0f32.to_bits()));
         let normalize = Arc::new(AtomicBool::new(true));
         let spectrum = Arc::new(SpectrumState::new());
+        let dsp = Arc::new(DspParams::new());
         let speed_handle = speed.clone();
         let normalize_handle = normalize.clone();
         let spectrum_handle = spectrum.clone();
+        let dsp_handle = dsp.clone();
         let loader_commands = commands.clone();
         let loader_generation = generation.clone();
         std::thread::Builder::new()
@@ -720,6 +1020,7 @@ impl AudioPlayer {
                     speed_handle.clone(),
                     normalize_handle.clone(),
                     spectrum_handle,
+                    dsp_handle,
                 );
             })
             .expect("Start native audio worker");
@@ -730,9 +1031,26 @@ impl AudioPlayer {
                 speed,
                 normalize,
                 spectrum,
+                dsp,
             },
             output,
         )
+    }
+    pub fn set_dsp(
+        &self,
+        bass_db: f32,
+        treble_db: f32,
+        reverb_mix: f32,
+        spatial_width: f32,
+        trim_silence: bool,
+    ) {
+        self.dsp
+            .update(bass_db, treble_db, reverb_mix, spatial_width, trim_silence);
+    }
+    pub fn set_loop(&self, start: Option<f64>, end: Option<f64>) {
+        let start = start.filter(|v| v.is_finite() && *v >= 0.0);
+        let end = end.filter(|v| v.is_finite() && *v >= 0.0);
+        let _ = self.commands.send(Command::SetLoop { start, end });
     }
     pub fn spectrum_snapshot(&self, out: &mut [f32]) -> usize {
         self.spectrum.snapshot(out)
@@ -800,7 +1118,8 @@ impl AudioPlayer {
 }
 
 // PCM gain is measured in the loader; long streams retain a bounded rolling envelope.
-// Also taps mono frames into the lock-free 32-band FFT spectrum without extra allocations.
+// Also runs optional zero-allocation real-time DSP (biquad bass/treble, M/S spatial,
+// lazy stereo reverb, soft-clipper, intro silence trim) and feeds the lock-free 32-band FFT.
 struct NormalizedSource<S> {
     inner: S,
     enabled: Arc<AtomicBool>,
@@ -809,6 +1128,20 @@ struct NormalizedSource<S> {
     gain: f32,
     rms_counter: u8,
     spectrum: Arc<SpectrumState>,
+    dsp: Arc<DspParams>,
+    dsp_rev: u32,
+    dsp_active: bool,
+    eq_active: bool,
+    reverb_mix: f32,
+    spatial_width: f32,
+    bass_coeffs: BiquadCoeffs,
+    treble_coeffs: BiquadCoeffs,
+    bass_state: [BiquadState; 2],
+    treble_state: [BiquadState; 2],
+    reverb: Option<Box<StereoReverb>>,
+    pending_right: Option<f32>,
+    leading_trim_frames: usize,
+    sample_rate: u32,
     channels: usize,
     inv_channels: f32,
     channel_acc: f32,
@@ -824,9 +1157,18 @@ impl<S: Source<Item = f32>> NormalizedSource<S> {
         enabled: Arc<AtomicBool>,
         fixed_gain: Option<f32>,
         spectrum: Arc<SpectrumState>,
+        dsp: Arc<DspParams>,
+        trim_intro: bool,
     ) -> Self {
         let channels = (inner.channels() as usize).max(1);
-        Self {
+        let sample_rate = inner.sample_rate().max(8_000);
+        let trim_frames = if trim_intro && dsp.trim_silence() {
+            // Trim up to 8 seconds of dead digital silence at track start (YouTube intros).
+            (sample_rate as usize).saturating_mul(8)
+        } else {
+            0
+        };
+        let mut me = Self {
             inner,
             enabled,
             fixed_gain,
@@ -834,6 +1176,20 @@ impl<S: Source<Item = f32>> NormalizedSource<S> {
             gain: 1.0,
             rms_counter: 0,
             spectrum,
+            dsp,
+            dsp_rev: 0,
+            dsp_active: false,
+            eq_active: false,
+            reverb_mix: 0.0,
+            spatial_width: 1.0,
+            bass_coeffs: BiquadCoeffs::BYPASS,
+            treble_coeffs: BiquadCoeffs::BYPASS,
+            bass_state: [BiquadState::default(); 2],
+            treble_state: [BiquadState::default(); 2],
+            reverb: None,
+            pending_right: None,
+            leading_trim_frames: trim_frames,
+            sample_rate,
             channels,
             inv_channels: 1.0 / channels as f32,
             channel_acc: 0.0,
@@ -841,15 +1197,37 @@ impl<S: Source<Item = f32>> NormalizedSource<S> {
             fft_buf: [0.0; FFT_SIZE],
             fft_pos: 0,
             fft_skip: 0,
-        }
+        };
+        me.sync_dsp();
+        me
     }
-}
 
-impl<S: Source<Item = f32>> Iterator for NormalizedSource<S> {
-    type Item = f32;
-    fn next(&mut self) -> Option<f32> {
-        let sample = self.inner.next()?;
-        let out = if !self.enabled.load(Ordering::Relaxed) {
+    #[inline]
+    fn sync_dsp(&mut self) {
+        let (rev, bass_db, treble_db, reverb_mix, spatial_width) = self.dsp.snapshot();
+        if rev == self.dsp_rev {
+            return;
+        }
+        self.dsp_rev = rev;
+        let sr = self.sample_rate as f32;
+        self.bass_coeffs = BiquadCoeffs::low_shelf(sr, 110.0, bass_db);
+        self.treble_coeffs = BiquadCoeffs::high_shelf(sr, 8_500.0, treble_db);
+        self.eq_active = bass_db.abs() >= 0.05 || treble_db.abs() >= 0.05;
+        self.reverb_mix = reverb_mix;
+        self.spatial_width = spatial_width;
+        if reverb_mix > 0.001 && self.reverb.is_none() {
+            self.reverb = Some(Box::new(StereoReverb::new(self.sample_rate)));
+        } else if reverb_mix <= 0.001 && self.reverb.is_some() {
+            // Release reverb delay buffers when turned off to keep RAM lean.
+            self.reverb = None;
+        }
+        self.dsp_active =
+            self.eq_active || reverb_mix > 0.001 || (spatial_width - 1.0).abs() > 0.01;
+    }
+
+    #[inline]
+    fn normalize_sample(&mut self, sample: f32) -> f32 {
+        if !self.enabled.load(Ordering::Relaxed) {
             sample
         } else if let Some(gain) = self.fixed_gain {
             sample * gain
@@ -863,30 +1241,145 @@ impl<S: Source<Item = f32>> Iterator for NormalizedSource<S> {
                 self.gain += (target - self.gain) * 0.05;
             }
             (sample * self.gain).clamp(-1.0, 1.0)
-        };
+        }
+    }
+
+    #[inline]
+    fn feed_fft(&mut self, mono: f32) {
+        if self.fft_skip == 0 {
+            self.fft_buf[self.fft_pos] = mono;
+            self.fft_pos += 1;
+            if self.fft_pos >= FFT_SIZE {
+                self.fft_pos = 0;
+                if self.spectrum.is_active() {
+                    self.spectrum.push_window(&self.fft_buf);
+                }
+                self.fft_skip = FFT_WINDOW_STRIDE - 1;
+            }
+        } else {
+            self.fft_pos += 1;
+            if self.fft_pos >= FFT_SIZE {
+                self.fft_pos = 0;
+                self.fft_skip -= 1;
+            }
+        }
+    }
+}
+
+impl<S: Source<Item = f32>> Iterator for NormalizedSource<S> {
+    type Item = f32;
+    fn next(&mut self) -> Option<f32> {
+        if let Some(right) = self.pending_right.take() {
+            return Some(right);
+        }
+
+        // Pull next sample, optionally trimming dead leading silence on full-frame boundaries.
+        let mut first = self.inner.next()?;
+        if self.leading_trim_frames > 0 && self.channel_idx == 0 {
+            const SILENCE_THRESH: f32 = 0.0015;
+            if self.channels == 2 {
+                let mut second = self.inner.next().unwrap_or(0.0);
+                while self.leading_trim_frames > 0
+                    && first.abs() < SILENCE_THRESH
+                    && second.abs() < SILENCE_THRESH
+                {
+                    self.leading_trim_frames -= 1;
+                    let Some(next_l) = self.inner.next() else {
+                        self.leading_trim_frames = 0;
+                        return None;
+                    };
+                    first = next_l;
+                    second = self.inner.next().unwrap_or(0.0);
+                }
+                self.leading_trim_frames = 0;
+                self.sync_dsp();
+                let mut l = self.normalize_sample(first);
+                let mut r = self.normalize_sample(second);
+                if self.dsp_active {
+                    if self.eq_active {
+                        l = self.bass_state[0].process(l, &self.bass_coeffs);
+                        l = self.treble_state[0].process(l, &self.treble_coeffs);
+                        r = self.bass_state[1].process(r, &self.bass_coeffs);
+                        r = self.treble_state[1].process(r, &self.treble_coeffs);
+                    }
+                    if (self.spatial_width - 1.0).abs() > 0.01 {
+                        let mid = 0.5 * (l + r);
+                        let side = 0.5 * (l - r) * self.spatial_width;
+                        l = mid + side;
+                        r = mid - side;
+                    }
+                    if let Some(rev) = self.reverb.as_mut() {
+                        (l, r) = rev.process_stereo(l, r, self.reverb_mix);
+                    }
+                    l = soft_clip(l);
+                    r = soft_clip(r);
+                }
+                self.feed_fft(0.5 * (l + r));
+                self.pending_right = Some(r);
+                return Some(l);
+            } else {
+                while self.leading_trim_frames > 0 && first.abs() < SILENCE_THRESH {
+                    self.leading_trim_frames -= 1;
+                    for _ in 1..self.channels {
+                        let _ = self.inner.next();
+                    }
+                    first = self.inner.next()?;
+                }
+                self.leading_trim_frames = 0;
+            }
+        }
+
+        if self.channel_idx == 0 {
+            self.sync_dsp();
+        }
+
+        // Fast stereo coupled path when DSP is active (EQ + M/S spatial + stereo reverb).
+        if self.channels == 2 && self.channel_idx == 0 && self.dsp_active {
+            let second = self.inner.next().unwrap_or(0.0);
+            let mut l = self.normalize_sample(first);
+            let mut r = self.normalize_sample(second);
+            if self.eq_active {
+                l = self.bass_state[0].process(l, &self.bass_coeffs);
+                l = self.treble_state[0].process(l, &self.treble_coeffs);
+                r = self.bass_state[1].process(r, &self.bass_coeffs);
+                r = self.treble_state[1].process(r, &self.treble_coeffs);
+            }
+            if (self.spatial_width - 1.0).abs() > 0.01 {
+                let mid = 0.5 * (l + r);
+                let side = 0.5 * (l - r) * self.spatial_width;
+                l = mid + side;
+                r = mid - side;
+            }
+            if let Some(rev) = self.reverb.as_mut() {
+                (l, r) = rev.process_stereo(l, r, self.reverb_mix);
+            }
+            l = soft_clip(l);
+            r = soft_clip(r);
+            self.feed_fft(0.5 * (l + r));
+            self.pending_right = Some(r);
+            return Some(l);
+        }
+
+        let mut out = self.normalize_sample(first);
+        if self.dsp_active {
+            let ch = self.channel_idx.min(1);
+            if self.eq_active {
+                out = self.bass_state[ch].process(out, &self.bass_coeffs);
+                out = self.treble_state[ch].process(out, &self.treble_coeffs);
+            }
+            if let Some(rev) = self.reverb.as_mut() {
+                let (wl, _) = rev.process_stereo(out, out, self.reverb_mix);
+                out = wl;
+            }
+            out = soft_clip(out);
+        }
         self.channel_acc += out;
         self.channel_idx += 1;
         if self.channel_idx >= self.channels {
             let mono = self.channel_acc * self.inv_channels;
             self.channel_acc = 0.0;
             self.channel_idx = 0;
-            if self.fft_skip == 0 {
-                self.fft_buf[self.fft_pos] = mono;
-                self.fft_pos += 1;
-                if self.fft_pos >= FFT_SIZE {
-                    self.fft_pos = 0;
-                    if self.spectrum.is_active() {
-                        self.spectrum.push_window(&self.fft_buf);
-                    }
-                    self.fft_skip = FFT_WINDOW_STRIDE - 1;
-                }
-            } else {
-                self.fft_pos += 1;
-                if self.fft_pos >= FFT_SIZE {
-                    self.fft_pos = 0;
-                    self.fft_skip -= 1;
-                }
-            }
+            self.feed_fft(mono);
         }
         Some(out)
     }
@@ -909,6 +1402,17 @@ impl<S: Source<Item = f32>> Source for NormalizedSource<S> {
         self.inner.try_seek(position)?;
         self.rms = 0.02;
         self.gain = 1.0;
+        self.pending_right = None;
+        self.channel_acc = 0.0;
+        self.channel_idx = 0;
+        self.leading_trim_frames = 0;
+        self.bass_state[0].reset();
+        self.bass_state[1].reset();
+        self.treble_state[0].reset();
+        self.treble_state[1].reset();
+        if let Some(rev) = self.reverb.as_mut() {
+            rev.clear();
+        }
         Ok(())
     }
 }
@@ -1485,6 +1989,7 @@ fn audio_loop(
     speed_store: Arc<AtomicU32>,
     normalize_store: Arc<AtomicBool>,
     spectrum: Arc<SpectrumState>,
+    dsp: Arc<DspParams>,
 ) {
     let mut state = PlayerState::default();
     let mut stream: Option<OutputStream> = None;
@@ -1501,7 +2006,10 @@ fn audio_loop(
     let mut speed = f32::from_bits(speed_store.load(Ordering::Relaxed));
     let mut last_emitted: Option<PlayerState> = None;
     loop {
-        let poll_wait = if state.playing || state.loading || wanted_playing {
+        let has_ab_loop = state.loop_a.is_some() && state.loop_b.is_some();
+        let poll_wait = if has_ab_loop && state.playing {
+            Duration::from_millis(120)
+        } else if state.playing || state.loading || wanted_playing {
             Duration::from_millis(350)
         } else {
             Duration::from_millis(2000)
@@ -1510,7 +2018,15 @@ fn audio_loop(
         let elapsed = clock.elapsed().as_secs_f64();
         clock = Instant::now();
         if let Some(output) = sink.as_ref() {
-            let position = output.get_pos().as_secs_f64();
+            let mut position = output.get_pos().as_secs_f64();
+            if let (Some(a), Some(b)) = (state.loop_a, state.loop_b) {
+                if wanted_playing && b > a + 0.25 && position >= b {
+                    if output.try_seek(Duration::from_secs_f64(a)).is_ok() {
+                        position = a;
+                        last_position = a;
+                    }
+                }
+            }
             if let Some(session) = session.as_mut() {
                 session.report.heard_seconds += audible_delta(
                     state.playing && !output.empty(),
@@ -1560,6 +2076,8 @@ fn audio_loop(
                 state.playing = false;
                 state.loading = true;
                 state.status.clear();
+                state.loop_a = None;
+                state.loop_b = None;
                 wanted_playing = true;
                 session = Some(Session {
                     report: ListeningReport {
@@ -1627,6 +2145,8 @@ fn audio_loop(
                                 normalize_store.clone(),
                                 prepared.gain,
                                 spectrum.clone(),
+                                dsp.clone(),
+                                start <= 0.05,
                             ));
                             state.duration = duration;
                             if duration > 0.0 {
@@ -1745,6 +2265,24 @@ fn audio_loop(
             Ok(Command::Normalize(enabled)) => {
                 normalize_store.store(enabled, Ordering::Relaxed);
             }
+            Ok(Command::SetLoop { start: a, end: b }) => {
+                let dur = state.duration.max(0.0);
+                let clamp_pos = |v: f64| if dur > 0.0 { v.clamp(0.0, dur) } else { v.max(0.0) };
+                match (a.map(clamp_pos), b.map(clamp_pos)) {
+                    (Some(la), Some(lb)) if lb > la + 0.25 => {
+                        state.loop_a = Some(la);
+                        state.loop_b = Some(lb);
+                    }
+                    (Some(la), None) => {
+                        state.loop_a = Some(la);
+                        state.loop_b = None;
+                    }
+                    _ => {
+                        state.loop_a = None;
+                        state.loop_b = None;
+                    }
+                }
+            }
             Ok(Command::Volume(volume)) => {
                 state.volume = volume;
                 if let Some(sink) = &sink {
@@ -1778,6 +2316,8 @@ fn audio_loop(
                 state.status.clear();
                 state.position = 0.0;
                 state.duration = 0.0;
+                state.loop_a = None;
+                state.loop_b = None;
                 wanted_playing = false;
             }
             Ok(Command::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -1941,5 +2481,77 @@ mod tests {
         assert_eq!(audio.source.channels(), 2);
         assert_eq!(audio.source.sample_rate(), 44100);
         assert_eq!(audio.duration, Some(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn dsp_bass_boost_increases_low_energy_without_clipping() {
+        let mut raw = Vec::with_capacity(44_100 * 2);
+        for i in 0..22_050 {
+            let s = (TAU * 70.0 * i as f32 / 44_100.0).sin() * 0.45;
+            raw.push(s);
+            raw.push(s);
+        }
+        let dry_rms = (raw.iter().map(|s| s * s).sum::<f32>() / raw.len() as f32).sqrt();
+        let buf = rodio::buffer::SamplesBuffer::new(2, 44_100, raw);
+        let dsp = Arc::new(DspParams::new());
+        dsp.update(7.0, 0.0, 0.0, 1.0, false);
+        let src = NormalizedSource::new(
+            buf,
+            Arc::new(AtomicBool::new(false)),
+            None,
+            Arc::new(SpectrumState::new()),
+            dsp,
+            false,
+        );
+        let out: Vec<f32> = src.collect();
+        let wet_rms = (out.iter().map(|s| s * s).sum::<f32>() / out.len() as f32).sqrt();
+        let max_abs = out.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+        assert!(wet_rms > dry_rms * 1.4, "bass boost should lift 70Hz energy: dry={dry_rms}, wet={wet_rms}");
+        assert!(max_abs <= 1.0, "soft limiter must prevent clipping: max={max_abs}");
+    }
+
+    #[test]
+    fn dsp_reverb_adds_tail_and_stays_bounded() {
+        let mut raw = vec![0.0f32; 44_100 * 2];
+        for i in 0..200 {
+            raw[i * 2] = 0.7;
+            raw[i * 2 + 1] = 0.7;
+        }
+        let buf = rodio::buffer::SamplesBuffer::new(2, 44_100, raw);
+        let dsp = Arc::new(DspParams::new());
+        dsp.update(0.0, 0.0, 0.45, 1.2, false);
+        let src = NormalizedSource::new(
+            buf,
+            Arc::new(AtomicBool::new(false)),
+            None,
+            Arc::new(SpectrumState::new()),
+            dsp,
+            false,
+        );
+        let out: Vec<f32> = src.collect();
+        let tail_energy: f32 = out[4000..16000].iter().map(|s| s.abs()).sum();
+        let max_abs = out.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+        assert!(tail_energy > 1.0, "reverb must produce an audible tail: {tail_energy}");
+        assert!(max_abs <= 1.0, "reverb output must stay bounded: {max_abs}");
+    }
+
+    #[test]
+    fn dsp_leading_silence_trim_preserves_stereo_alignment() {
+        let mut raw = vec![0.0f32; 2000]; // 1000 silent stereo frames
+        raw.extend_from_slice(&[0.5, -0.5, 0.25, -0.25]);
+        let buf = rodio::buffer::SamplesBuffer::new(2, 44_100, raw);
+        let dsp = Arc::new(DspParams::new());
+        dsp.update(0.0, 0.0, 0.0, 1.0, true);
+        let src = NormalizedSource::new(
+            buf,
+            Arc::new(AtomicBool::new(false)),
+            None,
+            Arc::new(SpectrumState::new()),
+            dsp,
+            true,
+        );
+        let out: Vec<f32> = src.collect();
+        assert_eq!(out.len(), 4);
+        assert!((out[0] - 0.5).abs() < 1e-4 && (out[1] + 0.5).abs() < 1e-4);
     }
 }

@@ -218,6 +218,7 @@ pub unsafe extern "C" fn sf_command(bytes: *const u8, length: usize) -> *mut c_c
             ),
             "player" => session.player_action(message["action"].as_str().unwrap_or("toggle")),
             "seek" => session.seek(message["value"].as_f64().unwrap_or(0.0)),
+            "ab-loop" => session.set_loop(message["start"].as_f64(), message["end"].as_f64()),
             "volume" => session.set_volume(message["value"].as_f64().unwrap_or(0.8) as f32),
             "volume-commit" => {
                 let value = message["value"].as_f64().unwrap_or(0.8).clamp(0.0, 1.0);

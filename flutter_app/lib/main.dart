@@ -12,6 +12,7 @@ import 'l10n.dart';
 import 'connections.dart';
 import 'anicry_motion.dart';
 import 'cider_shell.dart';
+import 'command_palette.dart';
 import 'discovery.dart';
 import 'profiles.dart';
 import 'design.dart';
@@ -305,24 +306,59 @@ class _WorkspaceState extends State<Workspace> {
 
   bool _onHardwareKey(KeyEvent event) {
     if (!mounted || c.updatePromptOpen) return false;
-    if (event.logicalKey != LogicalKeyboardKey.space) return false;
-    // Let Windows deliver WM_CHAR(' ') to Search or any active TextField
-    // without pausing or resuming the currently playing track.
-    if (_isTextInputFocused()) return false;
+    if (event is! KeyDownEvent && event is! KeyRepeatEvent) return false;
+    // Never hijack typing inside Search, Command Palette, or any TextField.
+    if (_isTextInputFocused() || redesignPrefs.commandPaletteOpen) return false;
     if (ModalRoute.of(context)?.isCurrent == false) return false;
     final hw = HardwareKeyboard.instance;
-    if (hw.isControlPressed ||
-        hw.isAltPressed ||
-        hw.isMetaPressed ||
-        hw.isShiftPressed) {
-      return false;
-    }
-    if (event is KeyDownEvent) {
-      c.player('toggle');
+    final ctrl = hw.isControlPressed;
+    final alt = hw.isAltPressed;
+    final meta = hw.isMetaPressed;
+    final shift = hw.isShiftPressed;
+
+    if (event.logicalKey == LogicalKeyboardKey.space &&
+        !ctrl &&
+        !alt &&
+        !meta &&
+        !shift) {
+      if (event is KeyDownEvent) c.player('toggle');
       return true;
     }
-    if (event is KeyRepeatEvent) {
+    if (event is! KeyDownEvent || alt || meta) return false;
+
+    if (ctrl && !shift && event.logicalKey == LogicalKeyboardKey.keyL) {
+      if (c.hasTrack) c.action('like', c.current);
       return true;
+    }
+    if (shift && !ctrl && event.logicalKey == LogicalKeyboardKey.arrowLeft) {
+      c.seekBy(-5);
+      return true;
+    }
+    if (shift && !ctrl && event.logicalKey == LogicalKeyboardKey.arrowRight) {
+      c.seekBy(5);
+      return true;
+    }
+    if (!ctrl && !shift) {
+      switch (event.logicalKey) {
+        case LogicalKeyboardKey.keyF:
+          redesignPrefs.toggleImmersive();
+          return true;
+        case LogicalKeyboardKey.keyV:
+          redesignPrefs.cycleVizMode();
+          return true;
+        case LogicalKeyboardKey.keyD:
+          redesignPrefs.toggleSoundFx();
+          return true;
+        case LogicalKeyboardKey.bracketLeft:
+          c.markLoopA();
+          return true;
+        case LogicalKeyboardKey.bracketRight:
+          c.markLoopB();
+          return true;
+        case LogicalKeyboardKey.backslash:
+          c.clearLoop();
+          return true;
+      }
     }
     return false;
   }
@@ -585,12 +621,14 @@ class _WorkspaceState extends State<Workspace> {
     return CallbackShortcuts(
       bindings: {
         const SingleActivator(LogicalKeyboardKey.keyK, control: true): () {
-          redesignPrefs.setImmersive(false);
-          navigate('search');
-          searchFocus.requestFocus();
+          redesignPrefs.toggleCommandPalette();
         },
         const SingleActivator(LogicalKeyboardKey.escape): () {
-          if (redesignPrefs.immersiveOpen) {
+          if (redesignPrefs.commandPaletteOpen) {
+            redesignPrefs.setCommandPalette(false);
+          } else if (redesignPrefs.soundFxOpen) {
+            redesignPrefs.setSoundFx(false);
+          } else if (redesignPrefs.immersiveOpen) {
             redesignPrefs.setImmersive(false);
           } else if (redesignPrefs.miniPlayerOpen) {
             redesignPrefs.toggleMiniPlayer();
@@ -716,6 +754,18 @@ class _WorkspaceState extends State<Workspace> {
               if (redesignPrefs.miniPlayerOpen)
                 CiderMiniPlayerCard(core: c, onAddPlaylist: addPlaylist),
               if (redesignPrefs.immersiveOpen) CiderImmersiveOverlay(core: c),
+              if (redesignPrefs.soundFxOpen) CiderSoundFxPanel(core: c),
+              if (redesignPrefs.commandPaletteOpen)
+                CommandPaletteOverlay(
+                  core: c,
+                  onClose: () => redesignPrefs.setCommandPalette(false),
+                  onSearchOnline: (term) {
+                    redesignPrefs.setImmersive(false);
+                    query.text = term;
+                    navigate('search');
+                    c.search(term, 'all');
+                  },
+                ),
             ],
           ),
         ),

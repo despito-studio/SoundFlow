@@ -2,9 +2,12 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 
+import 'ambient_mesh.dart';
 import 'core.dart';
 import 'design.dart';
+import 'lyrics.dart';
 import 'media_slider.dart';
+import 'text_polish.dart';
 import 'visualizer.dart';
 
 String _remainingClock(double position, double duration) {
@@ -396,9 +399,9 @@ class CiderLibraryPanel extends StatelessWidget {
                   for (final t in recents)
                     mediaRow(
                       leading: Artwork(trackCover(t), size: 34, radius: 7),
-                      title: trackTitle(t, context),
+                      title: core.displayTitle(t, context),
                       subtitle:
-                          '${trackArtist(t, context)} · ${sourceName(t, context)}',
+                          '${core.displayArtist(t, context)} · ${sourceName(t, context)}',
                       selected: trackKey(core.current) == trackKey(t),
                       onTap: () => core.play(t, recents),
                     ),
@@ -598,7 +601,7 @@ class CiderTopBar extends StatelessWidget {
                   ),
                 ),
                 child: InkWell(
-                  onTap: () => core.nav('search'),
+                  onTap: () => redesignPrefs.setCommandPalette(true),
                   borderRadius: BorderRadius.circular(15),
                   child: SizedBox(
                     height: 30,
@@ -647,9 +650,15 @@ class CiderTopBar extends StatelessWidget {
             const SizedBox(width: 6),
             circleBtn(
               Icons.format_quote_rounded,
-              'Immersive Lyrics & Visualizer Stage',
+              'Synced Lyrics & Immersive Stage (F)',
               active: redesignPrefs.immersiveOpen,
-              onTap: redesignPrefs.toggleImmersive,
+              onTap: () {
+                if (redesignPrefs.immersiveOpen) {
+                  redesignPrefs.setImmersive(false);
+                } else {
+                  redesignPrefs.setImmersiveTab(1);
+                }
+              },
             ),
             const SizedBox(width: 6),
             circleBtn(
@@ -729,7 +738,12 @@ class CiderHeroHeader extends StatelessWidget {
     final secondaryFill = light
         ? p.ink.withValues(alpha: .08)
         : Colors.white.withValues(alpha: .13);
-    final tone = ambientToneFor(ambientKey.isEmpty ? title : ambientKey);
+    final palette = ambientPaletteFor(ambientKey.isEmpty ? title : ambientKey);
+    final tone = palette.$1;
+    final cleanTitle = cleanDisplayTitle(
+      title,
+      enabled: core.cleanTitlesEnabled,
+    );
     return LayoutBuilder(
       builder: (context, box) {
         final compact = box.maxWidth < 640;
@@ -740,19 +754,19 @@ class CiderHeroHeader extends StatelessWidget {
             borderRadius: BorderRadius.circular(18),
             gradient: RadialGradient(
               center: const Alignment(-0.32, -0.35),
-              radius: 1.28,
+              radius: 1.32,
               colors: light
                   ? [
-                      Color.lerp(tone, Colors.white, .76)!,
-                      Color.lerp(tone, Colors.white, .90)!,
+                      Color.lerp(tone, Colors.white, .74)!,
+                      Color.lerp(palette.$2, Colors.white, .88)!,
                       p.surface,
                     ]
                   : [
-                      tone.withValues(alpha: .46),
-                      tone.withValues(alpha: .16),
-                      p.stage.withValues(alpha: .45),
+                      tone.withValues(alpha: .50),
+                      palette.$2.withValues(alpha: .24),
+                      p.stage.withValues(alpha: .48),
                     ],
-              stops: const [0.0, 0.48, 1.0],
+              stops: const [0.0, 0.50, 1.0],
             ),
             border: Border.all(color: p.hairline),
           ),
@@ -764,15 +778,17 @@ class CiderHeroHeader extends StatelessWidget {
                   borderRadius: BorderRadius.circular(14),
                   boxShadow: [
                     BoxShadow(
-                      color: Colors.black.withValues(alpha: light ? .14 : .48),
-                      blurRadius: light ? 22 : 28,
+                      color: (light ? Colors.black : tone).withValues(
+                        alpha: light ? .14 : .44,
+                      ),
+                      blurRadius: light ? 22 : 30,
                       offset: const Offset(0, 12),
                     ),
                   ],
                   border: Border.all(
                     color: light
                         ? p.hairline
-                        : Colors.white.withValues(alpha: .10),
+                        : Colors.white.withValues(alpha: .12),
                   ),
                 ),
                 child: Artwork(cover, size: artSize, radius: 13),
@@ -784,7 +800,7 @@ class CiderHeroHeader extends StatelessWidget {
                   mainAxisAlignment: MainAxisAlignment.end,
                   children: [
                     Text(
-                      title.toUpperCase(),
+                      cleanTitle.toUpperCase(),
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
@@ -1070,10 +1086,10 @@ class CiderQueuePanel extends StatelessWidget {
                               child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
-                                  Text(
-                                    trackTitle(track, context).toUpperCase(),
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
+                                  MarqueeText(
+                                    core.displayTitle(track, context).toUpperCase(),
+                                    animate: playing,
+                                    hoverOnly: true,
                                     style: TextStyle(
                                       fontFamily: SoundFlowType.heading,
                                       fontSize: 12,
@@ -1083,7 +1099,7 @@ class CiderQueuePanel extends StatelessWidget {
                                   ),
                                   const SizedBox(height: 2),
                                   Text(
-                                    trackArtist(track, context),
+                                    core.displayArtist(track, context),
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                     style: TextStyle(
@@ -1316,7 +1332,7 @@ class CiderQueuePanel extends StatelessWidget {
                                               CrossAxisAlignment.start,
                                           children: [
                                             Text(
-                                              trackTitle(item, context),
+                                              core.displayTitle(item, context),
                                               maxLines: 1,
                                               overflow: TextOverflow.ellipsis,
                                               style: TextStyle(
@@ -1327,7 +1343,7 @@ class CiderQueuePanel extends StatelessWidget {
                                             ),
                                             const SizedBox(height: 1.5),
                                             Text(
-                                            trackArtist(item, context),
+                                            core.displayArtist(item, context),
                                             maxLines: 1,
                                             overflow: TextOverflow.ellipsis,
                                             style: TextStyle(
@@ -1443,61 +1459,94 @@ class CiderBottomBar extends StatelessWidget {
         final vol = (pb['volume'] as num?)?.toDouble() ?? .8;
         final frac = dur > 0 ? (pos / dur).clamp(0.0, 1.0) : 0.0;
         final liked = hasTrack && core.isLiked(track);
-        final tone = ambientToneFor(trackKey(track));
+        final palette = ambientPaletteFor(trackKey(track));
+        final tone = palette.$1;
+        final highlight = palette.$3;
+        final adaptive = core.adaptiveAccentEnabled;
+        final barAccent = adaptive
+            ? (p.isLight
+                  ? Color.lerp(p.ink, tone, .46)!
+                  : Color.lerp(Colors.white, highlight, .48)!)
+            : (p.isLight ? p.ink : Colors.white);
+        final barSecondary = adaptive
+            ? (p.isLight ? tone : highlight)
+            : p.accent;
+        final loopAFrac = (dur > 0 && core.loopA != null)
+            ? (core.loopA! / dur).clamp(0.0, 1.0)
+            : null;
+        final loopBFrac = (dur > 0 && core.loopB != null)
+            ? (core.loopB! / dur).clamp(0.0, 1.0)
+            : null;
+        final fxBadge = switch (core.dspMode) {
+          'bass' => 'BASS',
+          'slowed' => 'SLOW',
+          'nightcore' => 'NC',
+          'spatial' => '8D',
+          'custom' => 'FX',
+          _ => core.dspActive ? 'FX' : null,
+        };
+        final loopActive = core.loopA != null && core.loopB != null;
 
-        return Container(
-          height: 68,
-          padding: const EdgeInsets.symmetric(horizontal: 14),
-          decoration: BoxDecoration(
-            color: p.bar,
-            border: Border(top: BorderSide(color: p.hairline)),
-          ),
-          child: Row(
-            children: [
-              // Left Track Block (click to open Immersive Stage!)
-              SizedBox(
-                width: 240,
-                child: hasTrack
-                    ? InkWell(
-                        onTap: redesignPrefs.toggleImmersive,
-                        borderRadius: BorderRadius.circular(10),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 4,
-                            vertical: 4,
-                          ),
-                          child: Row(
-                            children: [
-                              Artwork(trackCover(track), size: 44, radius: 8),
-                              const SizedBox(width: 10),
-                              Expanded(
-                                child: Column(
-                                  mainAxisAlignment: MainAxisAlignment.center,
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text(
-                                      trackTitle(track, context),
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        fontSize: 12.5,
-                                        fontWeight: FontWeight.w600,
-                                        color: p.ink,
-                                      ),
-                                    ),
-                                    const SizedBox(height: 2),
-                                    Text(
-                                      trackArtist(track, context),
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        fontSize: 11,
-                                        color: p.muted,
-                                      ),
-                                    ),
-                                  ],
-                                ),
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            BassEdgeGlow(
+              playing: playing,
+              color: adaptive ? highlight : p.accent,
+              readSpectrum: core.readSpectrum,
+            ),
+            Container(
+              height: 68,
+              padding: const EdgeInsets.symmetric(horizontal: 14),
+              decoration: BoxDecoration(
+                color: p.bar,
+                border: Border(top: BorderSide(color: p.hairline)),
+              ),
+              child: Row(
+                children: [
+                  // Left Track Block (click to open Immersive Stage!)
+                  SizedBox(
+                    width: 240,
+                    child: hasTrack
+                        ? InkWell(
+                            onTap: redesignPrefs.toggleImmersive,
+                            borderRadius: BorderRadius.circular(10),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 4,
+                                vertical: 4,
                               ),
+                              child: Row(
+                                children: [
+                                  Artwork(trackCover(track), size: 44, radius: 8),
+                                  const SizedBox(width: 10),
+                                  Expanded(
+                                    child: Column(
+                                      mainAxisAlignment: MainAxisAlignment.center,
+                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      children: [
+                                        MarqueeText(
+                                          core.displayTitle(track, context),
+                                          animate: playing,
+                                          style: TextStyle(
+                                            fontSize: 12.5,
+                                            fontWeight: FontWeight.w600,
+                                            color: p.ink,
+                                          ),
+                                        ),
+                                        const SizedBox(height: 2),
+                                        Text(
+                                          core.displayArtist(track, context),
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 11,
+                                            color: p.muted,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
                               IconButton(
                                 tooltip: liked
                                     ? 'Remove from Favorites'
@@ -1636,12 +1685,17 @@ class CiderBottomBar extends StatelessWidget {
                               playing: playing,
                               progress: frac,
                               volume: vol,
-                              mode: redesignPrefs.vizMode,
-                              accent: p.isLight
-                                  ? Color.lerp(p.ink, tone, .38)!
-                                  : Color.lerp(Colors.white, tone, .35)!,
+                              mode: redesignPrefs.vizMode == 'radial'
+                                  ? 'bars'
+                                  : redesignPrefs.vizMode,
+                              accent: barAccent,
+                              secondaryAccent: barSecondary,
                               muted: p.muted,
                               height: 18,
+                              showPeaks: false,
+                              durationSeconds: dur,
+                              loopAFrac: loopAFrac,
+                              loopBFrac: loopBFrac,
                               seed: trackKey(track).hashCode,
                               readSpectrum: core.readSpectrum,
                               onSeekFraction: dur > 0
@@ -1670,12 +1724,62 @@ class CiderBottomBar extends StatelessWidget {
                 ),
               ),
 
-              // Right Volume + Sleep Timer + Stage / Mini-Player / Island Controls
+              // Right Volume + Sound FX + Sleep Timer + Stage / Island Controls
               SizedBox(
-                width: 288,
+                width: 318,
                 child: Row(
                   mainAxisAlignment: MainAxisAlignment.end,
                   children: [
+                    Tooltip(
+                      message: 'Sound FX & A-B Loop (D)',
+                      child: Material(
+                        color:
+                            redesignPrefs.soundFxOpen ||
+                                fxBadge != null ||
+                                loopActive
+                            ? (adaptive ? highlight : p.accent).withValues(
+                                alpha: p.isLight ? .14 : .20,
+                              )
+                            : Colors.transparent,
+                        borderRadius: BorderRadius.circular(10),
+                        child: InkWell(
+                          onTap: redesignPrefs.toggleSoundFx,
+                          borderRadius: BorderRadius.circular(10),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 7,
+                              vertical: 5,
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.tune_rounded,
+                                  size: 16,
+                                  color:
+                                      redesignPrefs.soundFxOpen ||
+                                          fxBadge != null ||
+                                          loopActive
+                                      ? (p.isLight ? tone : highlight)
+                                      : p.muted,
+                                ),
+                                if (fxBadge != null || loopActive) ...[
+                                  const SizedBox(width: 4),
+                                  Text(
+                                    fxBadge ?? 'A-B',
+                                    style: TextStyle(
+                                      fontSize: 9.5,
+                                      fontWeight: FontWeight.w700,
+                                      color: p.isLight ? tone : highlight,
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
                     PopupMenuButton<String>(
                       tooltip: core.sleepActive
                           ? 'Sleep Timer (${core.sleepLabel})'
@@ -1774,12 +1878,18 @@ class CiderBottomBar extends StatelessWidget {
                       onPressed: hasTrack ? () => onAddPlaylist(track) : null,
                     ),
                     IconButton(
-                      tooltip: 'Immersive Stage',
+                      tooltip: 'Synced Lyrics & Immersive Stage (F)',
                       visualDensity: VisualDensity.compact,
                       iconSize: 17,
                       color: redesignPrefs.immersiveOpen ? p.ink : p.muted,
                       icon: const Icon(Icons.format_quote_rounded),
-                      onPressed: redesignPrefs.toggleImmersive,
+                      onPressed: () {
+                        if (redesignPrefs.immersiveOpen) {
+                          redesignPrefs.setImmersive(false);
+                        } else {
+                          redesignPrefs.setImmersiveTab(1);
+                        }
+                      },
                     ),
                     IconButton(
                       tooltip: 'Mute',
@@ -1815,6 +1925,8 @@ class CiderBottomBar extends StatelessWidget {
               ),
             ],
           ),
+        ),
+          ],
         );
       },
     );
@@ -1822,7 +1934,7 @@ class CiderBottomBar extends StatelessWidget {
 }
 
 /// 7. Immersive Full-Stage Lyrics / Focus Queue + Big Visualizer Window
-/// (Reproduces the iconic lower-center ambient tinted panel in the screenshot!).
+/// Backed by an opaque GPU liquid mesh fragment shader (zero UI bleed-through).
 class CiderImmersiveOverlay extends StatelessWidget {
   const CiderImmersiveOverlay({super.key, required this.core});
 
@@ -1841,16 +1953,19 @@ class CiderImmersiveOverlay extends StatelessWidget {
         final dur = (pb['duration'] as num?)?.toDouble() ?? 0;
         final vol = (pb['volume'] as num?)?.toDouble() ?? .8;
         final frac = dur > 0 ? (pos / dur).clamp(0.0, 1.0) : 0.0;
-        final tone = ambientToneFor(trackKey(track));
+        final key = trackKey(track);
+        final palette = ambientPaletteFor(key);
+        final tone = palette.$1;
+        final highlight = palette.$3;
         final queue = core.queue;
         final curIdx = queue.isEmpty
             ? 0
             : core.queueIndex.clamp(0, queue.length - 1);
         final focusLines = <String>[
-          if (hasTrack) trackTitle(track, context),
-          if (hasTrack) trackArtist(track, context),
+          if (hasTrack) core.displayTitle(track, context),
+          if (hasTrack) core.displayArtist(track, context),
           for (var i = curIdx + 1; i < queue.length && i < curIdx + 6; i++)
-            trackTitle(queue[i], context),
+            core.displayTitle(queue[i], context),
           if (!hasTrack) 'Play any song to enter Immersive Stage',
         ];
 
@@ -1862,269 +1977,332 @@ class CiderImmersiveOverlay extends StatelessWidget {
         final fgSub = light
             ? p.ink.withValues(alpha: .58)
             : const Color(0xa6ffffff);
+        final tab = redesignPrefs.immersiveTab;
 
         return Positioned.fill(
           child: Container(
             margin: const EdgeInsets.all(14),
             decoration: BoxDecoration(
-              color: light ? Colors.white : const Color(0xff141418),
               borderRadius: BorderRadius.circular(18),
-              gradient: RadialGradient(
-                center: const Alignment(-0.25, -0.15),
-                radius: 1.35,
-                colors: light
-                    ? [
-                        Color.lerp(tone, Colors.white, .80)!,
-                        Color.lerp(tone, Colors.white, .92)!,
-                        Colors.white,
-                      ]
-                    : [
-                        Color.lerp(tone, const Color(0xff141418), .32)!,
-                        Color.lerp(tone, const Color(0xff141418), .74)!,
-                        const Color(0xff141418),
-                      ],
-                stops: const [0.0, 0.55, 1.0],
-              ),
               border: Border.all(
-                color: light ? p.hairline : Colors.white.withValues(alpha: .12),
+                color: light ? p.hairline : Colors.white.withValues(alpha: .14),
               ),
               boxShadow: [
                 BoxShadow(
-                  color: Colors.black.withValues(alpha: light ? .16 : .72),
+                  color: Colors.black.withValues(alpha: light ? .16 : .75),
                   blurRadius: 48,
                   offset: const Offset(0, 20),
                 ),
               ],
             ),
-            child: Column(
-              children: [
-                // Top Strip inside Immersive Stage
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(22, 16, 18, 8),
-                  child: Row(
-                    children: [
-                      Container(
-                        padding: const EdgeInsets.all(3),
-                        decoration: BoxDecoration(
-                          color: light
-                              ? p.ink.withValues(alpha: .06)
-                              : Colors.black.withValues(alpha: .28),
-                          borderRadius: BorderRadius.circular(10),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            _tabBtn(
-                              'Focus View',
-                              !redesignPrefs.immersiveVisualizerTab,
-                              () => redesignPrefs.setImmersiveVisualizerTab(
-                                false,
-                              ),
-                              fg: fg,
-                              light: light,
-                            ),
-                            _tabBtn(
-                              'Live Visualizer',
-                              redesignPrefs.immersiveVisualizerTab,
-                              () =>
-                                  redesignPrefs.setImmersiveVisualizerTab(true),
-                              fg: fg,
-                              light: light,
-                            ),
-                          ],
-                        ),
-                      ),
-                      const Spacer(),
-                      Material(
-                        color: light
-                            ? p.ink.withValues(alpha: .08)
-                            : Colors.white.withValues(alpha: .12),
-                        borderRadius: BorderRadius.circular(16),
-                        child: InkWell(
-                          onTap: () => redesignPrefs.setImmersive(false),
-                          borderRadius: BorderRadius.circular(16),
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 14,
-                              vertical: 6,
-                            ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(Icons.close_rounded, size: 15, color: fg),
-                                const SizedBox(width: 5),
-                                Text(
-                                  'Close (Esc)',
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.w600,
-                                    color: fg,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-
-                // Main Split Stage (Left Big Square Art + Scrubber | Right Focus Typography or Visualizer)
-                Expanded(
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(44, 10, 44, 34),
+            child: AmbientMeshBackdrop(
+              seedKey: key,
+              light: light,
+              playing: playing,
+              readSpectrum: core.readSpectrum,
+              borderRadius: BorderRadius.circular(18),
+              child: Column(
+                children: [
+                  // Top Strip inside Immersive Stage
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(22, 16, 18, 8),
                     child: Row(
                       children: [
-                        // Left Column: Big Cover + Hairline Scrubber + Centered Title/Artist
-                        SizedBox(
-                          width: 310,
-                          child: Column(
-                            mainAxisAlignment: MainAxisAlignment.center,
+                        Container(
+                          padding: const EdgeInsets.all(3),
+                          decoration: BoxDecoration(
+                            color: light
+                                ? p.ink.withValues(alpha: .06)
+                                : Colors.black.withValues(alpha: .32),
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
                             children: [
-                              Container(
-                                decoration: BoxDecoration(
-                                  borderRadius: BorderRadius.circular(14),
-                                  boxShadow: [
-                                    BoxShadow(
-                                      color: Colors.black.withValues(
-                                        alpha: light ? .16 : .52,
-                                      ),
-                                      blurRadius: 34,
-                                      offset: const Offset(0, 16),
-                                    ),
-                                  ],
-                                ),
-                                child: Artwork(
-                                  trackCover(track),
-                                  size: 274,
-                                  radius: 14,
-                                ),
+                              _tabBtn(
+                                'Focus View',
+                                tab == 0,
+                                () => redesignPrefs.setImmersiveTab(0),
+                                fg: fg,
+                                light: light,
                               ),
-                              const SizedBox(height: 24),
-                              Row(
-                                mainAxisAlignment:
-                                    MainAxisAlignment.spaceBetween,
-                                children: [
-                                  Text(
-                                    clock(pos),
-                                    style: TextStyle(
-                                      fontSize: 11,
-                                      color: fgMuted,
-                                      fontFeatures: const [
-                                        ui.FontFeature.tabularFigures(),
-                                      ],
-                                    ),
-                                  ),
-                                  Text(
-                                    _remainingClock(pos, dur),
-                                    style: TextStyle(
-                                      fontSize: 11,
-                                      color: fgMuted,
-                                      fontFeatures: const [
-                                        ui.FontFeature.tabularFigures(),
-                                      ],
-                                    ),
-                                  ),
-                                ],
+                              _tabBtn(
+                                'Lyrics',
+                                tab == 1,
+                                () => redesignPrefs.setImmersiveTab(1),
+                                fg: fg,
+                                light: light,
                               ),
-                              const SizedBox(height: 6),
-                              MediaSlider(
-                                value: frac,
-                                onChanged: dur > 0
-                                    ? (v) => core.command({
-                                        'type': 'seek',
-                                        'value': v * dur,
-                                      })
-                                    : null,
-                              ),
-                              const SizedBox(height: 16),
-                              Text(
-                                hasTrack
-                                    ? trackTitle(track, context).toUpperCase()
-                                    : 'SOUNDFLOW',
-                                textAlign: TextAlign.center,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontFamily: SoundFlowType.heading,
-                                  fontSize: 15,
-                                  fontWeight: FontWeight.w700,
-                                  color: fg,
-                                ),
-                              ),
-                              const SizedBox(height: 4),
-                              Text(
-                                hasTrack
-                                    ? '${trackArtist(track, context)} · ${sourceName(track, context)}'
-                                    : 'Select any track',
-                                textAlign: TextAlign.center,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(fontSize: 12, color: fgSub),
-                              ),
-                              const SizedBox(height: 18),
-                              Row(
-                                mainAxisAlignment: MainAxisAlignment.center,
-                                children: [
-                                  IconButton(
-                                    onPressed: () => core.player('previous'),
-                                    icon: Icon(
-                                      Icons.skip_previous_rounded,
-                                      color: fg,
-                                    ),
-                                  ),
-                                  const SizedBox(width: 8),
-                                  Material(
-                                    color: fg,
-                                    shape: const CircleBorder(),
-                                    child: InkWell(
-                                      onTap: () => core.player('toggle'),
-                                      customBorder: const CircleBorder(),
-                                      child: SizedBox(
-                                        width: 46,
-                                        height: 46,
-                                        child: Icon(
-                                          playing
-                                              ? Icons.pause_rounded
-                                              : Icons.play_arrow_rounded,
-                                          size: 26,
-                                          color: light
-                                              ? Colors.white
-                                              : const Color(0xff111113),
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                  const SizedBox(width: 8),
-                                  IconButton(
-                                    onPressed: () => core.player('next'),
-                                    icon: Icon(
-                                      Icons.skip_next_rounded,
-                                      color: fg,
-                                    ),
-                                  ),
-                                ],
+                              _tabBtn(
+                                'Live Visualizer',
+                                tab == 2,
+                                () => redesignPrefs.setImmersiveTab(2),
+                                fg: fg,
+                                light: light,
                               ),
                             ],
                           ),
                         ),
+                        const Spacer(),
+                        Tooltip(
+                          message: redesignPrefs.vinylMode
+                              ? 'Switch to Cover Art'
+                              : 'Switch to Spinning Vinyl',
+                          child: Material(
+                            color: redesignPrefs.vinylMode
+                                ? highlight.withValues(alpha: .28)
+                                : (light
+                                      ? p.ink.withValues(alpha: .07)
+                                      : Colors.white.withValues(alpha: .10)),
+                            borderRadius: BorderRadius.circular(16),
+                            child: InkWell(
+                              onTap: redesignPrefs.toggleVinylMode,
+                              borderRadius: BorderRadius.circular(16),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 6,
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(
+                                      Icons.album_rounded,
+                                      size: 15,
+                                      color: redesignPrefs.vinylMode
+                                          ? (light ? tone : highlight)
+                                          : fg,
+                                    ),
+                                    const SizedBox(width: 5),
+                                    Text(
+                                      'Vinyl',
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w600,
+                                        color: fg,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Material(
+                          color: light
+                              ? p.ink.withValues(alpha: .08)
+                              : Colors.white.withValues(alpha: .12),
+                          borderRadius: BorderRadius.circular(16),
+                          child: InkWell(
+                            onTap: () => redesignPrefs.setImmersive(false),
+                            borderRadius: BorderRadius.circular(16),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 14,
+                                vertical: 6,
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(Icons.close_rounded, size: 15, color: fg),
+                                  const SizedBox(width: 5),
+                                  Text(
+                                    'Close (Esc)',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w600,
+                                      color: fg,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
 
-                        const SizedBox(width: 56),
+                  // Main Split Stage (Left Beat-Reactive Art/Vinyl | Right Focus / Synced Lyrics / Live Visualizer)
+                  Expanded(
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(44, 10, 44, 34),
+                      child: Row(
+                        children: [
+                          SizedBox(
+                            width: 316,
+                            child: Column(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                BeatReactiveArtwork(
+                                  cover: trackCover(track),
+                                  size: 274,
+                                  playing: playing,
+                                  vinylMode: redesignPrefs.vinylMode,
+                                  glowColor: light ? Colors.black : tone,
+                                  light: light,
+                                  readSpectrum: core.readSpectrum,
+                                ),
+                                const SizedBox(height: 24),
+                                Row(
+                                  mainAxisAlignment:
+                                      MainAxisAlignment.spaceBetween,
+                                  children: [
+                                    Text(
+                                      clock(pos),
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        color: fgMuted,
+                                        fontFeatures: const [
+                                          ui.FontFeature.tabularFigures(),
+                                        ],
+                                      ),
+                                    ),
+                                    if (core.loopA != null)
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 7,
+                                          vertical: 1.5,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: highlight.withValues(alpha: .22),
+                                          borderRadius: BorderRadius.circular(8),
+                                        ),
+                                        child: Text(
+                                          core.loopB != null
+                                              ? 'A-B ${clock(core.loopA!)}–${clock(core.loopB!)}'
+                                              : 'A ${clock(core.loopA!)}',
+                                          style: TextStyle(
+                                            fontSize: 10,
+                                            fontWeight: FontWeight.w700,
+                                            color: light ? tone : highlight,
+                                          ),
+                                        ),
+                                      ),
+                                    Text(
+                                      _remainingClock(pos, dur),
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        color: fgMuted,
+                                        fontFeatures: const [
+                                          ui.FontFeature.tabularFigures(),
+                                        ],
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 6),
+                                MediaSlider(
+                                  value: frac,
+                                  onChanged: dur > 0
+                                      ? (v) => core.command({
+                                          'type': 'seek',
+                                          'value': v * dur,
+                                        })
+                                      : null,
+                                ),
+                                const SizedBox(height: 16),
+                                MarqueeText(
+                                  hasTrack
+                                      ? core.displayTitle(track, context).toUpperCase()
+                                      : 'SOUNDFLOW',
+                                  animate: playing,
+                                  textAlign: TextAlign.center,
+                                  style: TextStyle(
+                                    fontFamily: SoundFlowType.heading,
+                                    fontSize: 15,
+                                    fontWeight: FontWeight.w700,
+                                    color: fg,
+                                  ),
+                                ),
+                                const SizedBox(height: 4),
+                                Text(
+                                  hasTrack
+                                      ? '${core.displayArtist(track, context)} · ${sourceName(track, context)}'
+                                      : 'Select any track',
+                                  textAlign: TextAlign.center,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(fontSize: 12, color: fgSub),
+                                ),
+                                const SizedBox(height: 18),
+                                Row(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  children: [
+                                    IconButton(
+                                      onPressed: () => core.player('previous'),
+                                      icon: Icon(
+                                        Icons.skip_previous_rounded,
+                                        color: fg,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Material(
+                                      color: fg,
+                                      shape: const CircleBorder(),
+                                      child: InkWell(
+                                        onTap: () => core.player('toggle'),
+                                        customBorder: const CircleBorder(),
+                                        child: SizedBox(
+                                          width: 46,
+                                          height: 46,
+                                          child: Icon(
+                                            playing
+                                                ? Icons.pause_rounded
+                                                : Icons.play_arrow_rounded,
+                                            size: 26,
+                                            color: light
+                                                ? Colors.white
+                                                : const Color(0xff111113),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    IconButton(
+                                      onPressed: () => core.player('next'),
+                                      icon: Icon(
+                                        Icons.skip_next_rounded,
+                                        color: fg,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ],
+                            ),
+                          ),
 
-                        // Right Column: Iconic Progressive Dimmed Typography OR Big Live Visualizer
-                        Expanded(
-                          child: redesignPrefs.immersiveVisualizerTab
-                              ? Column(
+                          const SizedBox(width: 56),
+
+                          // Right Column: Focus View / Synced Lyrics / Live Visualizer
+                          Expanded(
+                            child: switch (tab) {
+                              1 => SyncedLyricsView(
+                                  trackKey: key,
+                                  title: trackTitle(track, context),
+                                  artist: trackArtist(track, context),
+                                  position: pos,
+                                  duration: dur,
+                                  fg: fg,
+                                  offline: core.arguments.contains('--offline'),
+                                  onSeek: dur > 0
+                                      ? (sec) => core.command({
+                                          'type': 'seek',
+                                          'value': sec.clamp(0.0, dur),
+                                        })
+                                      : null,
+                                ),
+                              2 => Column(
                                   mainAxisAlignment: MainAxisAlignment.center,
                                   crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
                                     Text(
-                                      'Live Audio Spectrum',
+                                      'Live Audio Spectrum · 32-Band Real FFT',
                                       style: TextStyle(
                                         fontSize: 13,
                                         fontWeight: FontWeight.w600,
-                                        color: fg.withValues(alpha: .72),
+                                        color: fg.withValues(alpha: .74),
                                       ),
                                     ),
                                     const SizedBox(height: 18),
@@ -2135,10 +2313,15 @@ class CiderImmersiveOverlay extends StatelessWidget {
                                       mode: redesignPrefs.vizMode == 'off'
                                           ? 'bars'
                                           : redesignPrefs.vizMode,
-                                      accent: fg,
+                                      accent: light ? tone : fg,
+                                      secondaryAccent: highlight,
                                       muted: fg.withValues(alpha: .35),
-                                      height: 140,
-                                      seed: trackKey(track).hashCode,
+                                      height: redesignPrefs.vizMode == 'radial'
+                                          ? 230
+                                          : 165,
+                                      showPeaks: true,
+                                      durationSeconds: dur,
+                                      seed: key.hashCode,
                                       readSpectrum: core.readSpectrum,
                                       onSeekFraction: dur > 0
                                           ? (f) => core.command({
@@ -2154,6 +2337,7 @@ class CiderImmersiveOverlay extends StatelessWidget {
                                           ('bars', 'Bars'),
                                           ('wave', 'Wave'),
                                           ('mirror', 'Mirror'),
+                                          ('radial', 'Radial'),
                                         ])
                                           Padding(
                                             padding: const EdgeInsets.only(
@@ -2172,8 +2356,8 @@ class CiderImmersiveOverlay extends StatelessWidget {
                                       ],
                                     ),
                                   ],
-                                )
-                              : Column(
+                                ),
+                              _ => Column(
                                   mainAxisAlignment: MainAxisAlignment.center,
                                   crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
@@ -2210,27 +2394,33 @@ class CiderImmersiveOverlay extends StatelessWidget {
                                       ),
                                     const SizedBox(height: 24),
                                     SizedBox(
-                                      width: 260,
+                                      width: 280,
                                       child: SoundFlowVisualizer(
                                         playing: playing,
                                         progress: frac,
                                         volume: vol,
-                                        mode: redesignPrefs.vizMode,
-                                        accent: fg.withValues(alpha: .88),
-                                        muted: p.muted,
-                                        height: 26,
-                                        seed: trackKey(track).hashCode,
+                                        mode: redesignPrefs.vizMode == 'radial'
+                                            ? 'bars'
+                                            : redesignPrefs.vizMode,
+                                        accent: fg.withValues(alpha: .90),
+                                        secondaryAccent: highlight,
+                                        muted: fg.withValues(alpha: .35),
+                                        height: 30,
+                                        showPeaks: true,
+                                        seed: key.hashCode,
                                         readSpectrum: core.readSpectrum,
                                       ),
                                     ),
                                   ],
                                 ),
-                        ),
-                      ],
+                            },
+                          ),
+                        ],
+                      ),
                     ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         );
@@ -2246,7 +2436,7 @@ class CiderImmersiveOverlay extends StatelessWidget {
     required bool light,
   }) => Material(
     color: active
-        ? fg.withValues(alpha: light ? .12 : .18)
+        ? fg.withValues(alpha: light ? .12 : .20)
         : Colors.transparent,
     borderRadius: BorderRadius.circular(8),
     child: InkWell(
@@ -2260,6 +2450,309 @@ class CiderImmersiveOverlay extends StatelessWidget {
             fontSize: 12,
             fontWeight: FontWeight.w600,
             color: active ? fg : fg.withValues(alpha: .65),
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
+/// 7b. Floating Real-Time Rust DSP Sound FX Rack + A-B Loop Controller.
+class CiderSoundFxPanel extends StatelessWidget {
+  const CiderSoundFxPanel({super.key, required this.core});
+
+  final Core core;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.paints;
+    final presets = const [
+      ('pure', 'Pure'),
+      ('bass', 'Bass Boost'),
+      ('slowed', 'Slowed + Rev'),
+      ('nightcore', 'Nightcore'),
+      ('spatial', 'Spatial 8D'),
+    ];
+
+    Widget sliderRow(
+      String label,
+      String valueText,
+      double value,
+      double min,
+      double max,
+      ValueChanged<double> onChanged,
+    ) => Padding(
+      padding: const EdgeInsets.symmetric(vertical: 2),
+      child: Row(
+        children: [
+          SizedBox(
+            width: 70,
+            child: Text(
+              label,
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w600,
+                color: p.muted,
+              ),
+            ),
+          ),
+          Expanded(
+            child: SliderTheme(
+              data: SliderTheme.of(context).copyWith(
+                trackHeight: 3,
+                thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 5),
+                activeTrackColor: p.accent,
+              ),
+              child: Slider(
+                value: value.clamp(min, max),
+                min: min,
+                max: max,
+                onChanged: onChanged,
+              ),
+            ),
+          ),
+          SizedBox(
+            width: 48,
+            child: Text(
+              valueText,
+              textAlign: TextAlign.right,
+              style: TextStyle(
+                fontSize: 11,
+                fontWeight: FontWeight.w600,
+                color: p.ink,
+                fontFeatures: const [ui.FontFeature.tabularFigures()],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+
+    return Positioned(
+      right: 16,
+      bottom: 80,
+      child: ValueListenableBuilder<Json>(
+        valueListenable: core.playback,
+        builder: (context, _, _) {
+          final loopA = core.loopA;
+          final loopB = core.loopB;
+          return Material(
+            color: p.elevated,
+            elevation: 20,
+            borderRadius: BorderRadius.circular(16),
+            child: Container(
+              width: 344,
+              padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(16),
+                border: Border.all(
+                  color: p.ink.withValues(alpha: p.isLight ? .12 : .14),
+                ),
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Icon(Icons.tune_rounded, size: 16, color: p.accent),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          'Sound FX · Rust DSP',
+                          style: TextStyle(
+                            fontFamily: SoundFlowType.heading,
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w700,
+                            color: p.ink,
+                          ),
+                        ),
+                      ),
+                      TextButton(
+                        onPressed: () => core.applyDspPreset('pure'),
+                        style: TextButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                          minimumSize: const Size(0, 26),
+                        ),
+                        child: Text(
+                          'Reset',
+                          style: TextStyle(fontSize: 11.5, color: p.muted),
+                        ),
+                      ),
+                      InkWell(
+                        onTap: () => redesignPrefs.setSoundFx(false),
+                        borderRadius: BorderRadius.circular(8),
+                        child: Padding(
+                          padding: const EdgeInsets.all(4),
+                          child: Icon(Icons.close_rounded, size: 16, color: p.muted),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [
+                      for (final item in presets)
+                        Material(
+                          color: core.dspMode == item.$1
+                              ? p.accent.withValues(alpha: p.isLight ? .16 : .24)
+                              : p.ink.withValues(alpha: .06),
+                          borderRadius: BorderRadius.circular(9),
+                          child: InkWell(
+                            onTap: () => core.applyDspPreset(item.$1),
+                            borderRadius: BorderRadius.circular(9),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 5.5,
+                              ),
+                              child: Text(
+                                item.$2,
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: core.dspMode == item.$1
+                                      ? (p.isLight ? p.ink : p.accent)
+                                      : p.ink.withValues(alpha: .82),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  sliderRow(
+                    'Speed',
+                    '${core.playbackSpeed.toStringAsFixed(2)}x',
+                    core.playbackSpeed,
+                    0.65,
+                    1.50,
+                    (v) => core.updateSettingsPatch({
+                      'dsp_mode': 'custom',
+                      'playback_speed': (v * 20).round() / 20.0,
+                    }),
+                  ),
+                  sliderRow(
+                    'Bass',
+                    '+${core.dspBassDb.toStringAsFixed(1)} dB',
+                    core.dspBassDb,
+                    0.0,
+                    9.0,
+                    (v) => core.updateSettingsPatch({
+                      'dsp_mode': 'custom',
+                      'dsp_bass_db': (v * 2).round() / 2.0,
+                    }),
+                  ),
+                  sliderRow(
+                    'Reverb',
+                    '${(core.dspReverbMix * 100).round()}%',
+                    core.dspReverbMix,
+                    0.0,
+                    0.65,
+                    (v) => core.updateSettingsPatch({
+                      'dsp_mode': 'custom',
+                      'dsp_reverb_mix': (v * 100).round() / 100.0,
+                    }),
+                  ),
+                  sliderRow(
+                    'Treble',
+                    '${core.dspTrebleDb >= 0 ? '+' : ''}${core.dspTrebleDb.toStringAsFixed(1)} dB',
+                    core.dspTrebleDb,
+                    -4.0,
+                    6.0,
+                    (v) => core.updateSettingsPatch({
+                      'dsp_mode': 'custom',
+                      'dsp_treble_db': (v * 2).round() / 2.0,
+                    }),
+                  ),
+                  sliderRow(
+                    'Width',
+                    '${(core.dspSpatialWidth * 100).round()}%',
+                    core.dspSpatialWidth,
+                    0.5,
+                    1.8,
+                    (v) => core.updateSettingsPatch({
+                      'dsp_mode': 'custom',
+                      'dsp_spatial_width': (v * 20).round() / 20.0,
+                    }),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 8),
+                    child: Divider(height: 1, color: p.hairline),
+                  ),
+                  Row(
+                    children: [
+                      Text(
+                        'A-B Loop',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w700,
+                          color: p.ink,
+                        ),
+                      ),
+                      const Spacer(),
+                      _loopChip(
+                        loopA != null ? 'A · ${clock(loopA)}' : 'Set A [',
+                        active: loopA != null,
+                        onTap: core.hasTrack ? core.markLoopA : null,
+                        p: p,
+                      ),
+                      const SizedBox(width: 6),
+                      _loopChip(
+                        loopB != null ? 'B · ${clock(loopB)}' : 'Set B ]',
+                        active: loopB != null,
+                        onTap: core.hasTrack ? core.markLoopB : null,
+                        p: p,
+                      ),
+                      if (loopA != null || loopB != null) ...[
+                        const SizedBox(width: 6),
+                        _loopChip(
+                          'Clear',
+                          active: false,
+                          onTap: core.clearLoop,
+                          p: p,
+                        ),
+                      ],
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _loopChip(
+    String label, {
+    required bool active,
+    required VoidCallback? onTap,
+    required Paints p,
+  }) => Material(
+    color: active
+        ? p.accent.withValues(alpha: p.isLight ? .16 : .24)
+        : p.ink.withValues(alpha: .06),
+    borderRadius: BorderRadius.circular(8),
+    child: InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(8),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4.5),
+        child: Text(
+          label,
+          style: TextStyle(
+            fontSize: 11,
+            fontWeight: FontWeight.w600,
+            color: onTap == null
+                ? p.muted.withValues(alpha: .4)
+                : active
+                ? (p.isLight ? p.ink : p.accent)
+                : p.ink,
+            fontFeatures: const [ui.FontFeature.tabularFigures()],
           ),
         ),
       ),

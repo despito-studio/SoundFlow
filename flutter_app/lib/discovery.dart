@@ -108,8 +108,8 @@ class _DiscoveryPageState extends State<DiscoveryPage> {
           CiderHeroHeader(
             core: c,
             cover: trackCover(heroTrack),
-            title: trackTitle(heroTrack, context),
-            subtitle: trackArtist(heroTrack, context),
+            title: c.displayTitle(heroTrack, context),
+            subtitle: c.displayArtist(heroTrack, context),
             ambientKey: trackKey(heroTrack),
             pills: [
               'Single',
@@ -251,7 +251,7 @@ class _DiscoveryPageState extends State<DiscoveryPage> {
                                             CrossAxisAlignment.start,
                                         children: [
                                           Text(
-                                            trackTitle(t, context),
+                                            c.displayTitle(t, context),
                                             maxLines: 1,
                                             overflow: TextOverflow.ellipsis,
                                             style: TextStyle(
@@ -264,7 +264,7 @@ class _DiscoveryPageState extends State<DiscoveryPage> {
                                           ),
                                           const SizedBox(height: 3),
                                           Text(
-                                            trackArtist(t, context),
+                                            c.displayArtist(t, context),
                                             maxLines: 1,
                                             overflow: TextOverflow.ellipsis,
                                             style: TextStyle(
