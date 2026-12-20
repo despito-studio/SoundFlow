@@ -218,7 +218,7 @@ void main() {
     return mouse;
   }
 
-  testWidgets('workspace sidebar uses text-only navigation and profile links', (
+  testWidgets('workspace sidebar and rail navigate library, profile and playlists', (
     tester,
   ) async {
     final core = PreviewCore();
@@ -228,22 +228,20 @@ void main() {
       Workspace(core),
       size: const Size(1280, 800),
     );
-    expect(find.text('SoundFlow'), findsOneWidget);
-    expect(find.text('Головна'), findsOneWidget);
-    expect(find.text('Пошук').first, findsOneWidget);
-    expect(find.text('Каталог'), findsOneWidget);
-    expect(find.text('Мій профіль'), findsOneWidget);
-    expect(find.text('Улюблене'), findsOneWidget);
-    expect(find.byTooltip('Головна'), findsNothing);
-    expect(find.text('Головна').evaluate().first.widget, isA<Text>());
+    expect(find.text('Library'), findsOneWidget);
+    expect(find.text('Favorite Songs'), findsOneWidget);
+    expect(find.text('Discovery Station'), findsOneWidget);
+    expect(find.byTooltip('Home'), findsOneWidget);
+    expect(find.byTooltip('Library'), findsOneWidget);
+    expect(find.byTooltip('Profile'), findsAtLeastNWidgets(1));
 
-    await tester.tap(find.text('Каталог'));
+    await tester.tap(find.byTooltip('Library'));
     await tester.pumpAndSettle();
     expect(core.route, 'library');
-    await tester.tap(find.text('Мій профіль'));
+    await tester.tap(find.byTooltip('Profile').first);
     await tester.pumpAndSettle();
     expect(core.route, 'profile');
-    await tester.tap(find.text('Головна'));
+    await tester.tap(find.byTooltip('Home'));
     await tester.pump(const Duration(milliseconds: 300));
     await tester.tap(find.text('Для нічних прогулянок').first);
     await tester.pumpAndSettle();
@@ -561,7 +559,7 @@ void main() {
   ) async {
     final core = PreviewCore();
     await mount(tester, core, Workspace(core));
-    final theme = Theme.of(tester.element(find.text('Пошук').first));
+    final theme = Theme.of(tester.element(find.text('Останні запити').first));
     expect(theme.textTheme.bodyMedium?.fontFamily, SoundFlowType.body);
     expect(theme.textTheme.titleMedium?.fontFamily, SoundFlowType.body);
     expect(theme.textTheme.titleLarge?.fontFamily, SoundFlowType.heading);
@@ -814,7 +812,11 @@ void main() {
     tester,
   ) async {
     final core = PreviewCore();
-    await mount(tester, core, Workspace(core));
+    await mount(
+      tester,
+      core,
+      Scaffold(body: PlayerDock(core, onAddPlaylist: (_) {})),
+    );
     for (final id in ['track', 'volume']) {
       TestGesture? mouse;
       if (id == 'volume') {
@@ -870,11 +872,37 @@ void main() {
     }
 
     final core = PreviewCore();
-    await mount(tester, core, Workspace(core));
+    final query = TextEditingController();
+    final searchFocus = FocusNode();
+    addTearDown(() {
+      query.dispose();
+      searchFocus.dispose();
+    });
+    await mount(
+      tester,
+      core,
+      Scaffold(
+        body: Stack(
+          children: [
+            Positioned.fill(
+              child: ListView(
+                padding: const EdgeInsets.all(20),
+                children: [
+                  SearchPage(
+                    core,
+                    controller: query,
+                    focusNode: searchFocus,
+                    onAddPlaylist: (_) {},
+                  ),
+                ],
+              ),
+            ),
+            PlayerDock(core, onAddPlaylist: (_) {}),
+          ],
+        ),
+      ),
+    );
     await tester.tap(find.byType(TextField));
-    final searchFocus = tester
-        .widget<EditableText>(find.byType(EditableText))
-        .focusNode;
     final mouse = await hoverVolume(tester);
     await settle('initial hover');
     final popup = find.byKey(const ValueKey('dock-volume-popover'));
@@ -977,10 +1005,36 @@ void main() {
     'full-distance gestures preserve modal focus and restore search focus',
     (tester) async {
       final core = PreviewCore();
-      await mount(tester, core, Workspace(core));
-      final searchFocus = tester
-          .widget<EditableText>(find.byType(EditableText))
-          .focusNode;
+      final query = TextEditingController();
+      final searchFocus = FocusNode();
+      addTearDown(() {
+        query.dispose();
+        searchFocus.dispose();
+      });
+      await mount(
+        tester,
+        core,
+        Scaffold(
+          body: Stack(
+            children: [
+              Positioned.fill(
+                child: ListView(
+                  padding: const EdgeInsets.all(20),
+                  children: [
+                    SearchPage(
+                      core,
+                      controller: query,
+                      focusNode: searchFocus,
+                      onAddPlaylist: (_) {},
+                    ),
+                  ],
+                ),
+              ),
+              PlayerDock(core, onAddPlaylist: (_) {}),
+            ],
+          ),
+        ),
+      );
       await tester.tap(find.byType(TextField));
       await tester.pumpAndSettle();
       expect(searchFocus.hasFocus, isTrue);
@@ -1028,7 +1082,11 @@ void main() {
       final core = PreviewCore();
       core.state['queue_index'] = core.queue.length - 1;
       core.settings['repeat'] = 'all';
-      await mount(tester, core, Workspace(core));
+      await mount(
+        tester,
+        core,
+        Scaffold(body: PlayerDock(core, onAddPlaylist: (_) {})),
+      );
       await tester.tap(find.byKey(const ValueKey('dock-queue')));
       await tester.pumpAndSettle();
       expect(find.byType(TrackRow), findsNWidgets(7));
@@ -1069,7 +1127,12 @@ void main() {
     await tester.pump();
     expect(
       tester
-          .widget<LinearProgressIndicator>(find.byType(LinearProgressIndicator))
+          .widget<LinearProgressIndicator>(
+            find.descendant(
+              of: find.byType(SettingsPage),
+              matching: find.byType(LinearProgressIndicator),
+            ),
+          )
           .value,
       .42,
     );

@@ -81,7 +81,7 @@ void main() {
   ScrollPosition position(WidgetTester tester) => tester
       .state<ScrollableState>(
         find.descendant(
-          of: find.byType(CustomScrollView),
+          of: find.byKey(const ValueKey('collection-scroll')),
           matching: find.byType(Scrollable),
         ),
       )
@@ -102,7 +102,7 @@ void main() {
       await mount(tester, core);
       expectBoundedRows(tester);
       expect(find.text('Track 4999'), findsNothing);
-      expect(find.byType(CustomScrollView), findsOneWidget);
+      expect(find.byKey(const ValueKey('collection-scroll')), findsOneWidget);
       final first = tester.widget<TrackRow>(find.byType(TrackRow).first);
       expect(first.key, ValueKey('${trackKey(core.fixture.first)}:0'));
       position(tester).jumpTo(position(tester).maxScrollExtent);
@@ -149,7 +149,13 @@ void main() {
         expect(find.byType(FadeTransition), findsWidgets);
         await tester.pumpAndSettle();
         expect(position(tester).pixels, 0);
-        expect(find.text('Track 0'), findsOneWidget);
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('collection-scroll')),
+            matching: find.text('Track 0'),
+          ),
+          findsOneWidget,
+        );
         expectBoundedRows(tester);
         expect(tester.takeException(), isNull);
       },

@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.1.0
+
+- Живий GPU mesh-фон (GLSL fragment shader) в Immersive Stage, beat-reactive обкладинка та режим обертання вінілу (`Vinyl`).
+- Синхронізовані тексти пісень (`Lyrics`) через LRCLIB із кліком по рядку для перемотки.
+- Справжній 32-смуговий FFT-візуалізатор із гравітаційними Peak Hold Caps, градієнтом, круговим режимом `Radial`, hover-лупою з таймкодом на seekbar-і та `BassEdgeGlow`.
+- Вбудований zero-allocation Rust DSP Sound FX (`Pure`, `Bass Boost`, `Slowed + Reverb`, `Nightcore`, `Spatial 8D` + ручні повзунки Speed/Bass/Reverb/Treble/Width) і пропуск початкової тиші.
+- A–B Loop (`[` / `]` / `\`), Command Palette (`Ctrl+K`), очистка назв від `(Official Video)` / `[HQ]`, прогресивний стрімінг (старт після 256 КБ), таймер сну, Drag & Drop, OBS-експорт (`now-playing.txt` / `.json`) та фікс системного трею.
+
+[Опис випуску та завантаження](https://github.com/despito-studio/SoundFlow/releases/tag/v2.1.0).
+
 ## 1.1.2
 
 - Оновлення завантажуються у фоні та встановлюються під час наступного запуску; відтворення музики не переривається.

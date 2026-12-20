@@ -799,6 +799,7 @@ class _WorkspaceState extends State<Workspace> {
     final tracks = c.tracks;
     final queue = c.route == 'queue';
     return CustomScrollView(
+      key: const ValueKey('collection-scroll'),
       controller: scroll,
       slivers: [
         SliverPadding(

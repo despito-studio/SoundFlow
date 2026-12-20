@@ -236,8 +236,7 @@ class Core extends ChangeNotifier {
     return {...p, 'tracks': objects(p['tracks']).where(onlineTrack).toList()};
   }
 
-  String _previewLanguage = 'en';
-  String get language => _previewLanguage;
+  String get language => settings['language']?.toString() == 'en' ? 'en' : 'uk';
   String get scheme => settings['theme']?.toString() ?? 'dark';
   bool get dark => scheme != 'light';
   bool get reduced => settings['reduced_motion'] == true;
@@ -682,7 +681,7 @@ class Core extends ChangeNotifier {
       command({'type': 'call', 'method': method, 'args': args});
   void setting(String key, dynamic value) {
     if (key == 'language' && value != null) {
-      _previewLanguage = value.toString() == 'uk' ? 'uk' : 'en';
+      settings = {...settings, 'language': value.toString() == 'en' ? 'en' : 'uk'};
       notifyListeners();
     }
     command({
