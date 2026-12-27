@@ -6,6 +6,8 @@
 
 <p align="center">Музичний плеєр для Windows від Despito Studio.</p>
 
+Telegram: https://t.me/soundflowceo
+
 <p align="center">
   <a href="https://github.com/despito-studio/SoundFlow/releases">Завантажити</a> ·
   <a href="CHANGELOG.md">Що нового</a> ·
